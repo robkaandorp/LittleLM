@@ -3,7 +3,7 @@
 > A step-by-step reconstruction of a GPT-style language model in C# / .NET 11, for education.
 > This document is the source of truth for *why* and *how* we build what we build. It is updated at every milestone.
 
-**Status:** M0 — design. **Last updated:** milestone 0.
+**Status:** M0 complete. **Next:** M1 — tensors and math. **Last updated:** milestone 0.
 
 ---
 
@@ -278,11 +278,21 @@ controlling how adventurous the sampling is; they change *which* token is picked
 Each milestone has a **concept**, **deliverables** and **acceptance criteria**. We do not move on until the
 acceptance criteria are met and this document is updated.
 
-### M0 — Project scaffold
+### M0 — Project scaffold ✅
 - **Concept:** solution layout, test project, how to run single-file experiments.
-- **Deliverables:** `LittleLM.sln`, `src/LittleLM.Core`, `src/LittleLM.Cli`, `tests/LittleLM.Tests` (xUnit v3),
+- **Deliverables:** `LittleLM.slnx`, `src/LittleLM.Core`, `src/LittleLM.Cli`, `tests/LittleLM.Tests` (xUnit v3),
   `experiments/` folder, `global.json` pinning the SDK.
-- **Acceptance:** `dotnet build` and `dotnet test` are green; `dotnet run experiments/hello.cs` prints a number.
+- **Acceptance:** `dotnet build` and `dotnet test` are green; `dotnet run experiments/hello-tensor.cs` prints a number.
+- **Outcome (done):** build 0 warnings / 0 errors, 6 tests green, CLI prints help and version, experiment runs.
+  - `dotnet new sln` on .NET 11 produces `.slnx` (XML) by default rather than `.sln`; kept, see D-009.
+  - `dotnet new xunit --xunit-version v3` gives xUnit v3 with the Microsoft.Testing.Platform runner
+    (`xunit.v3.mtp-v2` 3.2.2) — the only NuGet packages in the repository.
+  - A shared `Directory.Build.props` turns warnings into errors (D-010). It immediately paid off: the CA2014
+    analyzer rejected a `stackalloc` inside a loop in the first experiment.
+  - `src/LittleLM.Core` starts with one deliberate primitive, `VectorMath.Dot` (scalar loop), so the test project has
+    something real to exercise; M9 adds a SIMD path next to it and measures the difference.
+  - `experiments/hello-tensor.cs` shows that a row-major flat array *is* a matrix and that matrix multiplication is
+    a grid of dot products — the two ideas M1 formalises in a `Tensor` type.
 
 ### M1 — Tensors and math
 - **Concept:** a tensor is a flat array plus a shape; operations are loops over it.
@@ -360,8 +370,9 @@ acceptance criteria are met and this document is updated.
 ### 6.1 Solution layout
 
 ```
-LittleLM.sln
-global.json                       # pins the .NET 11 SDK
+LittleLM.slnx                     # solution (XML format; .NET 11 and Visual Studio 2026 default)
+Directory.Build.props             # shared settings: net11.0, C# latest, nullable, warnings as errors
+global.json                       # pins the .NET 11 SDK and the Microsoft.Testing.Platform test runner
 src/LittleLM.Core/                # the library: everything educational
   Tensors/      Tensor.cs, TensorOps.cs, Shape.cs
   Autograd/     Node.cs, Ops.cs, Grad.cs
@@ -494,7 +505,7 @@ make the educational code *clearer*, never for their own sake:
 | Collection expressions `[1, 2, 3]` | Readable shape literals (`new Tensor([2, 3])`). |
 | Primary constructors | `Linear(int in, int out)` without boilerplate. |
 | `readonly record struct` for `Shape` | Cheap, immutable shape values. |
-| File-based apps (`dotnet run x.cs`) | Single-file experiments that need no project (used in `experiments/`). |
+| File-based apps (`dotnet run x.cs`, `#:project` directive) | Single-file experiments that need no project of their own but can reference `LittleLM.Core` (used in `experiments/`). |
 | `Random` generic APIs (`NextSingle`, `NextInteger`) | Seeded, reproducible initialisation. |
 
 Features we deliberately avoid: reflection-heavy "clever" code, dynamic, and anything that hides the math.
@@ -515,6 +526,9 @@ Short, dated decisions with their rationale. Changed decisions are recorded, not
 | D-006 | xUnit v3 + numerical gradient checks | Standard, fast, good .NET 11 template support | NUnit, MSTest |
 | D-007 | Character-level tokenisation, Tiny Shakespeare corpus | Smallest vocabulary (65), trivial tokenizer, trains in minutes | BPE (more realistic, but a distraction until M10) |
 | D-008 | Dropout = 0 for the first training runs | Clarity: one fewer moving part while debugging | 0.1 as in GPT-2 — introduced in M7 as a discussion topic |
+| D-009 | `.slnx` solution format | Default of the .NET 11 SDK; readable XML; supported by Visual Studio 2026 | Classic `.sln` (`dotnet new sln --format sln`) — only if an older tool needs it |
+| D-010 | Warnings as errors (`Directory.Build.props`) | Educational code should be exemplary; analyzers caught a real bug on day one (CA2014) | Default (warnings ignored) — too easy to let rot in |
+| D-011 | One tiny real primitive in Core at M0 (`VectorMath.Dot`) instead of an empty library | The test project needs a real anchor; the dot product is the primitive everything else builds on | A placeholder type — would be deleted anyway |
 
 ---
 

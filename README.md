@@ -37,7 +37,7 @@ deliverables and acceptance criteria for each are in the [design document](docs/
 
 | # | Milestone | What you will learn |
 |---|-----------|---------------------|
-| M0 | Project scaffold | Solution layout, test project, file-based experiments |
+| M0 | ✅ Project scaffold | Solution layout, test project, file-based experiments |
 | M1 | Tensors & math | Shapes, strides, elementwise ops, matrix multiplication, softmax |
 | M2 | Autograd engine | Computation graphs, reverse-mode differentiation, chain rule |
 | M3 | Neuron → dense layer → MLP | Weights, biases, activations, why non-linearity matters, SGD |
@@ -49,17 +49,19 @@ deliverables and acceptance criteria for each are in the [design document](docs/
 | M9 | Performance | SIMD with `Vector<T>`, allocations, parallelism, profiling |
 | M10 | Stretch goals | Checkpoint import, evaluation, KV cache, mixed precision |
 
-**Current status: M0 — design.** No code yet; the design document is the source of truth.
+**Current status: M0 done — project scaffold.** Next up: M1, tensors and math.
 
-## Planned project layout
+## Project layout
 
 ```
-LittleLM.sln
+LittleLM.slnx              # solution (the XML solution format, .NET 11 default)
+Directory.Build.props      # shared settings: net11.0, C# 15, nullable, warnings as errors
+global.json                # pins the .NET 11 SDK
 ├── src/
 │   ├── LittleLM.Core/       # tensors, autograd, layers, model, training (class library)
 │   └── LittleLM.Cli/        # command-line front end: train, sample, inspect
 ├── tests/
-│   └── LittleLM.Tests/      # xUnit tests, including numerical gradient checks
+│   └── LittleLM.Tests/      # xUnit v3 tests, including numerical gradient checks
 ├── experiments/             # single-file C# scripts (dotnet run experiments/xxx.cs)
 ├── data/                    # small training corpora (not committed if large)
 └── docs/
@@ -69,7 +71,8 @@ LittleLM.sln
 ## Getting started
 
 **Prerequisites:** [.NET 11 SDK](https://dotnet.microsoft.com/download/dotnet/11.0) or newer.
-No other dependencies — in particular no ML libraries, no Python, no GPU.
+No other dependencies for building and running — in particular no ML libraries, no Python, no GPU.
+(The test project uses xUnit v3; those are the only NuGet packages in the repository.)
 
 ```bash
 dotnet build          # build everything
