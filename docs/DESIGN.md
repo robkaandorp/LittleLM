@@ -1,0 +1,580 @@
+# LittleLM — Design Document
+
+> A step-by-step reconstruction of a GPT-style language model in C# / .NET 11, for education.
+> This document is the source of truth for *why* and *how* we build what we build. It is updated at every milestone.
+
+**Status:** M0 — design. **Last updated:** milestone 0.
+
+---
+
+## Contents
+
+1. [Purpose, goals and non-goals](#1-purpose-goals-and-non-goals)
+2. [Mental model: from a neuron to a Transformer](#2-mental-model-from-a-neuron-to-a-transformer)
+3. [The model we are building](#3-the-model-we-are-building)
+4. [Training and generation](#4-training-and-generation)
+5. [Milestones](#5-milestones)
+6. [Implementation design in C#](#6-implementation-design-in-c)
+7. [Decisions log](#7-decisions-log)
+8. [Glossary](#8-glossary)
+9. [References](#9-references)
+
+---
+
+## 1. Purpose, goals and non-goals
+
+### Goals
+
+- **Understanding.** Every component is written from scratch so that nothing is hidden. After finishing, a reader
+  should be able to explain each tensor in the model, what shape it has, and why it is there.
+- **Correctness.** Every operation is verified: shapes by tests, derivatives by numerical gradient checks,
+  complete layers by hand-computed examples.
+- **A complete loop.** Tokenize → embed → attend → predict → measure loss → backpropagate → update weights →
+  generate text. Nothing in the loop is a black box.
+- **Readability.** The whole model should fit in a few hundred lines of plain C# that can be read in an afternoon.
+
+### Non-goals
+
+- **Performance records.** We care about performance only as a teaching topic (milestone M9), not as an objective.
+- **Scale.** Models of up to a few million parameters, trained on a laptop CPU in minutes. No GPU, no distributed training.
+- **Production quality.** No checkpoint compatibility with Hugging Face out of the box (it may become a stretch goal),
+  no serving infrastructure, no fine-tuning tooling.
+- **Using ML libraries.** No TorchSharp, no ML.NET, no ONNX. Only the .NET base class library.
+
+---
+
+## 2. Mental model: from a neuron to a Transformer
+
+This section records the shared mental model we start from, including the refinements we agreed on in the first
+design conversation. It is deliberately written as a correction sequence: what is right, what is incomplete,
+and why.
+
+### 2.1 The starting point — "a feed-forward network of fully connected layers"
+
+The intuition we began with:
+
+> An LLM is a neural network, feed-forward, so no loops. Each layer consists of a number of neurons, where each
+> neuron is connected to each neuron of the next layer. This connection carries the signal forward and is adapted
+> by the value of that connection, which is called the weight.
+
+**Mostly right — and a great starting point.** Here is the scorecard:
+
+| Claim | Verdict | Refinement |
+|-------|---------|------------|
+| "It is a neural network" | ✅ Correct | — |
+| "It is feed-forward, so no loops" | ✅ For one forward pass | A *single* pass through the network is a directed acyclic graph: data flows one way, input to output. But see §2.5 for the loops that *do* exist: residual connections bypass layers, and **generation is a loop around the network**. |
+| "Each neuron is connected to each neuron of the next layer" | ✅ For a *dense* layer | This describes a **fully connected (dense / linear) layer**. Transformers are built from these, but they are not the whole story (§2.4). |
+| "The connection carries the signal, adapted by its weight" | ✅ Correct, but incomplete | A neuron also has a **bias** term, and — crucially — a **non-linear activation function**. Without the non-linearity, stacking layers would be pointless (§2.2). |
+| "The weight is the thing that is adapted" | ✅ Correct | The weights are the **learned parameters**. Training is exactly the process of adjusting them (§4). But note there are *two* different kinds of "weights" in an LLM (§2.6). |
+
+### 2.2 The neuron — weighted sum, bias, non-linearity
+
+A single neuron with `n` inputs computes:
+
+```
+y = activation( w₁·x₁ + w₂·x₂ + … + wₙ·xₙ + b )
+```
+
+- `x₁ … xₙ` are the inputs (the activations of neurons in the previous layer).
+- `w₁ … wₙ` are the **weights** — one per connection. They are what learning adjusts.
+- `b` is the **bias** — a per-neuron offset that lets the neuron fire even when all inputs are zero.
+- `activation(…)` is a fixed, **non-linear** function, e.g. ReLU (`max(0, z)`) or GELU.
+
+**Why the non-linearity is essential.** If neurons were purely linear, a stack of any number of layers would
+collapse into a single linear map: `(x·W₁)·W₂ = x·(W₁·W₂)`. The network would be no more expressive than one layer,
+no matter how deep. The non-linearity is what lets depth buy expressiveness. This is the single most important
+idea in the whole field, and it is easy to miss because the formulas look so simple.
+
+**A note on "connections".** Thinking of a dense layer as millions of individual wires is correct but unwieldy.
+In practice (and in our code) a layer is a **matrix multiplication**: stack all weights into a matrix `W` of shape
+`[inputs × outputs]`, and the whole layer computes `Y = X·W + b` for every input vector at once. Each *column* of `W`
+is one neuron's weight vector. This shift — from wires to matrices — is what makes neural networks fast, and it is
+the first thing we will implement (milestone M1).
+
+### 2.3 Stacking neurons: the multi-layer perceptron (MLP)
+
+Wire dense layers one after another, with non-linearities in between, and you get a **multi-layer perceptron**:
+
+```
+input → [Linear → ReLU] → [Linear → ReLU] → … → Linear → output
+```
+
+This is a genuine, complete, learnable function approximator. We will build one in milestone M3 and train it to
+solve a small problem (XOR, and a tiny regression), so that every idea so far — weights, biases, activations,
+loss, gradient descent — is exercised in the smallest possible setting before we add anything Transformer-specific.
+
+### 2.4 What an LLM adds on top of an MLP
+
+A Transformer language model is **not just a stack of dense layers**. It is a stack of **blocks**, where each block
+combines two sub-layers — one of which is exactly the MLP from §2.3, and the other is the piece that makes an LLM
+an LLM:
+
+1. **Token embeddings.** Text is first split into discrete symbols (tokens). Each token is mapped to a vector by
+   looking it up in a learned table. The embedding table *is* a matrix whose rows are learned — effectively a dense
+   layer whose input is a one-hot vector.
+2. **Positional information.** Dense layers and attention are order-agnostic on their own: shuffle the input tokens
+   and the outputs shuffle too. To know *which* word came *where*, we add a learned **positional embedding** to each
+   position in the sequence.
+3. **Self-attention.** The star of the show. For each token, attention computes how much it should "look at" every
+   other token in the context, and produces a weighted average of those tokens' values. Attention is what lets
+   information travel *between* positions in the sequence; the MLP only ever processes each position independently.
+4. **Residual connections and layer normalisation.** Each sub-layer is wrapped as
+   `x = x + SubLayer(LayerNorm(x))`. The `x + …` part is a **residual (skip) connection**: a shortcut around the
+   sub-layer, which makes very deep stacks trainable. Layer normalisation keeps the activations in a healthy numeric
+   range. These are the "loops" people mean when they say Transformers aren't *strictly* feed-forward in the simple
+   sense: they are shortcuts, not cycles, but data does bypass layers.
+5. **Output head.** A final linear layer projects each position's vector to a score (**logit**) for every token in
+   the vocabulary. A softmax turns the logits into a probability distribution over "what comes next".
+
+### 2.5 "No loops" — three different things that get confused
+
+It is worth separating three meanings of "loop", because they answer the "no loops" intuition precisely:
+
+| Kind of loop | Does it exist in an LLM? | Where |
+|--------------|---------------------------|-------|
+| **Recurrent loops** (output of step `t` fed back as input to step `t+1` *inside* the network) | ❌ Not in a Transformer | Recurrent networks (RNNs, LSTMs) have them; Transformers replaced them with attention in 2017. This is the sense in which "feed-forward, no loops" is exactly right. |
+| **Residual shortcuts** (a layer's input added to its output, bypassing the layer) | ✅ Yes, everywhere | Inside every block (§2.4). These are *acyclic* — the forward pass is still a DAG — but they mean the computation is not a simple chain of layers. |
+| **The autoregressive generation loop** | ✅ Yes, outside the network | To generate, we run the network on the text so far, take the prediction for the next token, append it, and run again. The *network* has no loop; the *process* that uses it does. (Milestone M8.) |
+
+So: "feed-forward, no loops" is a correct description of the **network**. It is not a description of **generation**.
+
+### 2.6 Two kinds of "weights" — a crucial distinction
+
+The word *weight* is overloaded in LLM literature, and keeping the two meanings apart prevents a lot of confusion:
+
+| | **Parameters** (connection weights) | **Attention weights** |
+|---|---|---|
+| What they are | The entries of `W` and `b` in every linear layer, the embedding tables, the layer-norm scales | The numbers computed by the softmax inside attention, for *this particular input* |
+| When they change | Only during **training**, by gradient descent | On **every forward pass**, as a function of the input text |
+| How many | Fixed by the architecture — the "parameter count" | Sequence-length × sequence-length per head, per block, per example |
+| Learned? | Yes — this is "the model" | No — they are *computed* from learned projections (Q, K, V) |
+
+When we say "the model has 800k parameters", we mean the first kind exclusively. When someone shows an attention
+heatmap ("the model is looking at the previous noun"), that is the second kind.
+
+### 2.7 The summary mental model
+
+> An LLM is a stack of blocks. Each block lets every token gather information from the other tokens (attention) and
+> then think about what it gathered (an MLP), with a shortcut around each step so depth stays trainable. Every arrow
+> in the diagram carries a number that was learned by gradient descent from examples of text — and at generation
+> time, we run the whole thing in a loop, one token at a time.
+
+---
+
+## 3. The model we are building
+
+A **decoder-only Transformer**, the GPT-2 family architecture. This is what we are aiming at; the milestones in §5
+get us there one piece at a time.
+
+### 3.1 Diagram
+
+```
+ tokens  [batch, context]                                  e.g. "R", "O", "M", "E", "O", ":"
+    │
+    ├── token embedding  (lookup in a vocab × d_model table) ─┐
+    ├── position embedding (lookup in a context × d_model table)├─► x  [batch, context, d_model]
+    │                                                        ┘
+    ▼
+ ┌──────────────────────────────────────────────────────────────────────┐
+ │  repeated n_layers times (the "residual stream")                      │
+ │                                                                      │
+ │      x = x + Attention( LayerNorm(x) )                                │
+ │      x = x + MLP( LayerNorm(x) )                                      │
+ └──────────────────────────────────────────────────────────────────────┘
+    ▼
+  LayerNorm
+    ▼
+  Linear (d_model → vocab)                   "logits"  [batch, context, vocab]
+    ▼
+  softmax over the vocabulary                probability of every possible next token, per position
+```
+
+Inside a single attention head (there are `n_heads` in parallel per block):
+
+```
+ q = x·W_q      k = x·W_k      v = x·W_v           [batch, context, d_head]   (learned projections)
+ scores  = q·kᵀ / √d_head                         [batch, context, context]  (how relevant is each earlier token?)
+ scores  = scores + causal_mask                   (positions > current are set to −∞, so the model cannot peek ahead)
+ weights = softmax(scores, over the key axis)     [batch, context, context]  (data-dependent — see §2.6)
+ output  = weights · v                            [batch, context, d_head]   (gather the relevant values)
+ heads   = concat(head₁ … head_n) · W_o           [batch, context, d_model]
+```
+
+Inside the MLP sub-layer:
+
+```
+ Linear (d_model → 4·d_model)  →  GELU  →  Linear (4·d_model → d_model)
+```
+
+### 3.2 Reference configuration
+
+The configuration we will train first. Tiny by any standard, large enough to learn something interesting on a
+small corpus.
+
+| Parameter | Value | Notes |
+|-----------|-------|-------|
+| Tokenization | character level | Smallest possible vocabulary (~65 symbols for Shakespeare); keeps the embedding table small and the tokenizer trivial (M4). |
+| `vocab_size` | 65 | Determined by the corpus. |
+| `context_length` | 128 | Maximum number of tokens the model can look back at. |
+| `d_model` (embedding width) | 128 | Width of the residual stream. |
+| `n_layers` | 4 | Number of Transformer blocks. |
+| `n_heads` | 4 | Attention heads per block; `d_head = d_model / n_heads = 32`. |
+| `d_ff` (MLP hidden width) | 512 | `4 × d_model`, the conventional ratio. |
+| `dropout` | 0.0 | Off for clarity. We discuss it in M7 as a regulariser. |
+| Precision | `float` (32-bit) | See D-002. |
+| **Total parameters** | **≈ 0.8 M** | ~197k per block × 4 + embeddings (~8k) + positions (~16k) + final norm. |
+
+### 3.3 Parameter count sanity check
+
+Per block: attention has four projections of `d_model × d_model` (`W_q, W_k, W_v, W_o`) = 4·128² = 65,536;
+the MLP has two matrices, `128×512` and `512×128` = 131,072; biases and two layer norms add a few hundred.
+That is ≈ 197k per block, × 4 = ≈ 790k. Adding the token and position embeddings brings the total to ≈ 0.8M.
+Keeping this arithmetic in mind is useful: it is the first thing to check when a model trains too slowly or
+runs out of memory, and it is a nice test for our own layer implementations (M6: "the model reports the parameter
+count we computed by hand").
+
+---
+
+## 4. Training and generation
+
+### 4.1 What "learning" means
+
+The model is a function `f(tokens; θ)` with parameters `θ` (all the weights and biases). Training means:
+
+1. Take a chunk of text and present it as `(input, target)` pairs shifted by one token: given `t₀ … tₙ`, predict `t₁ … tₙ₊₁`.
+2. Run the forward pass to get a probability distribution over the next token at every position.
+3. Measure how wrong it was with a **loss**: cross-entropy, i.e. the negative log-probability the model assigned to
+   the *actual* next token, averaged over all positions:
+   `L = − (1/N) Σ log p(target_t | tokens_<t)`.
+4. Compute, for every parameter, **how much the loss would change if that parameter were nudged** — the gradient
+   `∂L/∂θ`. This is done efficiently by **backpropagation**, which is just the chain rule applied backwards through
+   the computation graph (M2).
+5. Nudge every parameter a small step against its gradient: `θ ← θ − lr · ∂L/∂θ`. This is **gradient descent**.
+6. Repeat thousands of times with different chunks. The optimiser starts as plain SGD (M3) and becomes **AdamW** (M7).
+
+That is all "learning" is: adjusting connection weights by following gradients. No rules are written by hand; the
+structure is fixed, and the weights are found by optimisation.
+
+### 4.2 Generation — the loop around the network
+
+```
+text := prompt
+repeat max_tokens times:
+    logits := f(text[-context_length:])          // one forward pass over the last context_length tokens
+    p      := softmax(logits[last position] / temperature)
+    next   := sample(p, with top_k / nucleus filtering)
+    text   := text + next
+```
+
+Because each step depends on the previous one, generation is inherently sequential — one token at a time — even
+though training is fully parallel over positions. This asymmetry (parallel training, sequential inference) is a
+defining property of autoregressive language models. `temperature`, `top_k` and nucleus sampling are ways of
+controlling how adventurous the sampling is; they change *which* token is picked, not the model.
+
+---
+
+## 5. Milestones
+
+Each milestone has a **concept**, **deliverables** and **acceptance criteria**. We do not move on until the
+acceptance criteria are met and this document is updated.
+
+### M0 — Project scaffold
+- **Concept:** solution layout, test project, how to run single-file experiments.
+- **Deliverables:** `LittleLM.sln`, `src/LittleLM.Core`, `src/LittleLM.Cli`, `tests/LittleLM.Tests` (xUnit v3),
+  `experiments/` folder, `global.json` pinning the SDK.
+- **Acceptance:** `dotnet build` and `dotnet test` are green; `dotnet run experiments/hello.cs` prints a number.
+
+### M1 — Tensors and math
+- **Concept:** a tensor is a flat array plus a shape; operations are loops over it.
+- **Deliverables:** `Tensor` (flat `float[]`, `int[]` shape, row-major strides), elementwise add/sub/mul,
+  scalar ops, `Sum`/`Mean`/`Max`, transpose, `MatMul` (naive triple loop), numerically stable `Softmax`.
+- **Acceptance:** shape tests for every op; `MatMul` verified against a hand-computed 2×3 · 3×2 example;
+  `Softmax` of `[1000, 1000, 1000]` returns `[⅓, ⅓, ⅓]` without overflow.
+
+### M2 — Autograd engine
+- **Concept:** every operation records its inputs and knows how to propagate a gradient backwards; `Backward()` walks the graph in reverse topological order.
+- **Deliverables:** `Tensor` gains `RequiresGrad`, `Grad`, and a `Backward()` method; operations add, mul, matmul, neg, exp, log, sum, mean, relu, gelu, layernorm, softmax/cross-entropy; a `NoGrad` mode for inference.
+- **Acceptance:** numerical gradient check (central differences) passes for every op and for a composition of them; `y = x·W + b` with `x=[1,2]`, `W=[[1,2],[3,4]]`, `b=[0.5,−0.5]` matches a hand computation.
+
+### M3 — Neuron → dense layer → MLP
+- **Concept:** a layer is a matrix multiplication with a bias; an MLP is layers interleaved with non-linearities; training is gradient descent on a loss.
+- **Deliverables:** `Linear` (with Xavier/Kaiming-style initialisation), `ReLU`, `GELU`, `Mlp`, `Sgd` optimiser, `MeanSquaredError` and `CrossEntropy` losses.
+- **Acceptance:** a 2-layer MLP learns XOR to < 1% error in < 5k steps; the same MLP fits a tiny regression;
+  a plot/log of the loss shows a smooth decrease; removing the hidden non-linearity makes XOR **unlearnable** (we test this explicitly — it demonstrates §2.2).
+
+### M4 — Tokens and embeddings
+- **Concept:** text becomes integer IDs; IDs become vectors via a learned table; positions become vectors too.
+- **Deliverables:** character-level `Tokenizer` (build vocabulary from corpus, encode/decode), `Embedding` layer
+  (implemented as index lookup **and** as one-hot × matrix, with a test showing they are identical), `PositionalEmbedding`.
+- **Acceptance:** encode(decode(text)) round-trips any text; the embedding lookup equals the one-hot matmul; the
+  parameter count equals `vocab·d_model`; a test demonstrates that without positional embeddings the model's
+  output is invariant to shuffling the input order.
+
+### M5 — Attention
+- **Concept:** queries, keys and values; relevance scores; softmax; the causal mask; multiple heads.
+- **Deliverables:** `Linear` projections for Q/K/V, `ScaledDotProductAttention` with masking, `MultiHeadAttention`
+  with reshape/concat, a visualisation tool that prints an attention matrix for a short sequence.
+- **Acceptance:** a single head with known weights reproduces a hand-computed example; the causal mask means
+  position `t` has zero attention weight on positions `> t`; gradient checks pass; a 1-layer, 1-head model
+  trained on "copy the previous token" succeeds — attention must use the previous token to do it.
+
+### M6 — Transformer block and model
+- **Concept:** residual connections, layer normalisation, stacking, the output head.
+- **Deliverables:** `LayerNorm`, `TransformerBlock` (pre-norm: `x + Attn(LN(x))`, then `x + Mlp(LN(x))`),
+  `Gpt` model class assembling embeddings → blocks → final norm → logits head; a `ParameterCount` utility.
+- **Acceptance:** `ParameterCount` matches the hand computation of §3.3; the model runs forward on a batch and
+  produces logits of shape `[batch, context, vocab]`; gradient flows to every parameter (no `NaN`, no zero grads);
+  a tiny 1-layer model overfits a single sentence.
+
+### M7 — Training a GPT
+- **Concept:** next-token cross-entropy over a batch, mini-batches sampled from the corpus, AdamW, learning-rate warmup and decay, train/validation split.
+- **Deliverables:** `DataLoader` producing `(inputs, targets)` batches, `Trainer` with step logging, `AdamW`,
+  cosine/linear LR schedule, checkpoint save/load.
+- **Acceptance:** **overfit a single batch** to near-zero loss (the standard sanity test); then train on Tiny
+  Shakespeare for ~2–5k steps and reach a validation loss clearly below the unigram baseline; loss curves are
+  logged; sampling produces Shakespeare-like gibberish.
+
+### M8 — Generation
+- **Concept:** sampling from a distribution; controlling randomness; the autoregressive loop.
+- **Deliverables:** `Sampler` with greedy, temperature, top-k and nucleus (top-p); `generate(prompt, maxTokens)`.
+- **Acceptance:** greedy decoding is deterministic for a fixed model; temperature → 0 approaches greedy;
+  top-k = 1 equals greedy; generated text of 300 tokens runs in reasonable time.
+
+### M9 — Performance
+- **Concept:** where the time actually goes; SIMD; allocations; parallelism.
+- **Deliverables:** benchmark suite (BenchmarkDotNet is the one allowed dev-time dependency); `Vector<float>`-based
+  dot product and MatMul kernels; allocation audit of the training step; `Parallel.For` over the batch dimension.
+- **Acceptance:** before/after numbers documented here; outputs bitwise-identical (or within tolerance) to the naive
+  version; a training step is at least 5× faster than the M7 baseline on the reference configuration.
+
+### M10 — Stretch goals (pick and choose)
+- Import a nanoGPT checkpoint (`.pt` → raw tensors) and sample from it.
+- KV cache for faster generation (a direct consequence of the autoregressive loop).
+- `BFloat16` / `Half` experiments for memory and throughput (.NET 11 has `BFloat16` in the base library).
+- Evaluation: perplexity on held-out text, and a comparison of sampling strategies.
+
+---
+
+## 6. Implementation design in C#
+
+### 6.1 Solution layout
+
+```
+LittleLM.sln
+global.json                       # pins the .NET 11 SDK
+src/LittleLM.Core/                # the library: everything educational
+  Tensors/      Tensor.cs, TensorOps.cs, Shape.cs
+  Autograd/     Node.cs, Ops.cs, Grad.cs
+  Layers/       Linear.cs, Embedding.cs, LayerNorm.cs, Attention.cs, TransformerBlock.cs, Mlp.cs
+  Model/        Gpt.cs, GptConfig.cs
+  Training/     Loss.cs, Optimizer.cs (Sgd, AdamW), Trainer.cs, DataLoader.cs, Checkpoint.cs
+  Text/         Tokenizer.cs, Sampler.cs
+src/LittleLM.Cli/                 # train / sample / inspect commands
+tests/LittleLM.Tests/             # xUnit v3; one test class per component, plus GradCheckTests
+experiments/                      # single-file apps: dotnet run experiments/xxx.cs
+docs/DESIGN.md
+data/                             # corpora (Tiny Shakespeare)
+```
+
+### 6.2 The `Tensor` type
+
+A tensor is **a flat `float[]` plus an `int[]` shape**, interpreted in row-major order. No strides object, no
+views, no broadcasting in the beginning — explicit shapes are easier to reason about and easier to debug.
+
+```csharp
+public sealed class Tensor
+{
+    public ReadOnlySpan<int> Shape { get; }
+    public float[] Data { get; }              // row-major, Length == product(Shape)
+    public int Length { get; }                // product(Shape)
+
+    public Tensor(params int[] shape) { … }    // zero-initialised
+    public Tensor(int[] shape, float[] data) { … } // validates product(shape) == data.Length
+
+    public float this[params int[] indices] { get; set; }   // row-major index computation
+    public Tensor Reshape(params int[] shape);              // same data, new shape
+    public Tensor T { get; }                                // transpose (2-D only, initially)
+}
+```
+
+Design notes:
+
+- **Row-major** means the last index varies fastest: `A[i, j] = Data[i * cols + j]`. This matches C#'s natural
+  `for`-loop order, which matters for cache locality (§6.5).
+- **Shapes are validated** at every operation; a shape mismatch is a `ShaderException`-style hard error (an
+  exception with both shapes in the message), never a silent broadcast. When we *do* need broadcasting (adding a
+  bias vector to every row of a matrix), it is written as an explicit, named operation so the reader sees it.
+- **Why not `System.Numerics.Tensors`?** It is a perfectly good library, but it is a NuGet package (not in the shared
+  framework), its .NET 11 release changed shape-alignment semantics, and — most importantly — the point of M1 is to
+  *build* the tensor. We keep the door open to swap in `TensorPrimitives` kernels later (D-005).
+
+### 6.3 Autograd
+
+We use **reverse-mode automatic differentiation with a tape of closures**, in the spirit of Karpathy's micrograd:
+each output tensor remembers its inputs and a closure that, given `∂L/∂output`, adds its contribution to `∂L/∂input`.
+
+```csharp
+public sealed class Tensor
+{
+    public bool RequiresGrad { get; init; }
+    public Tensor? Grad { get; set; }          // same shape as Data; accumulated by Backward
+    internal List<(Tensor Input, Action<Tensor> Backward)> Parents { get; } = new();
+    internal Action<Tensor>? BackwardFn { get; set; }
+
+    public void Backward()                       // seeds Grad with ones and walks the graph in reverse topological order
+}
+```
+
+Why this design rather than hand-written backward passes:
+
+- It mirrors **exactly** how backprop is explained on a whiteboard: each op has a local rule, and the chain rule
+  glues them together. Reading `Ops.MatMul` shows both the forward formula and its derivative side by side.
+- Attention's backward pass is intricate. Hand-writing it is a source of silent bugs; composing it from verified
+  primitive ops is far more reliable, and the numerical gradient check (M2) catches mistakes immediately.
+- The cost is performance (allocations and delegate calls). We accept that; M9 shows where the time goes and what
+  fused kernels would buy. For a model of 0.8M parameters on CPU this is adequate.
+
+Each op is implemented as `static Tensor Ops.X(Tensor a, Tensor b)` with this shape:
+
+```csharp
+public static Tensor Mul(Tensor a, Tensor b)
+{
+    var out_ = Tensor.Elementwise(a, b, (x, y) => x * y);
+    if (a.RequiresGrad || b.RequiresGrad)
+        out_.BackwardFn = g => { a.AddGrad(g * b); b.AddGrad(g * a); };   // ∂(ab)/∂a = b, ∂(ab)/∂b = a
+    return out_;
+}
+}
+```
+
+The gradient rules we will need (and verify): add (pass-through), mul (swap), matmul (`dA = dC·Bᵀ`, `dB = Aᵀ·dC`),
+sum (broadcast ones), mean (ones / N), relu (mask), exp (`exp(x)`), log (`1/x`), softmax/cross-entropy (fused: `p − y`),
+layer-norm (the standard two-term formula), embedding (scatter-add into the table).
+
+### 6.4 Numerics
+
+- **Precision:** `float` (32-bit) throughout. Half precision is a stretch goal (M10).
+- **Softmax stability:** always subtract the row maximum before exponentiating; otherwise `exp(1000)` is `∞`.
+- **Layer norm:** ε = 1e-5 inside the square root, as in the reference implementations.
+- **Initialisation:** weights ~ `Normal(0, 0.02)` for embeddings and linear layers (GPT-2 convention), scaled by
+  `1/√(2·n_layers)` on residual projections; biases zero. Bad initialisation is the most common reason a tiny model
+  fails to train, and we test for it (M3, M6).
+- **Reproducibility:** all randomness flows through one seeded `System.Random`; a fixed seed gives identical runs on the same machine.
+- **Non-finite guards:** `Trainer` checks for `NaN`/`∞` in the loss every step and fails loudly with the step number.
+
+### 6.5 Performance (deferred to M9, designed for now)
+
+- **Loops in memory order.** Row-major access with the innermost loop over the last dimension is the single
+  biggest win in naive code.
+- **SIMD.** `System.Numerics.Vector<float>` (in the base library; 8 lanes per op on this machine) for the dot products
+  inside `MatMul` and for elementwise ops. Verified in-box in .NET 11 — no package needed.
+- **Allocations.** Reuse output buffers inside the training step; the autograd tape is the main allocation source.
+- **Parallelism.** `Parallel.For` over the batch dimension is embarrassingly parallel and keeps the code simple.
+- **Measurement first.** We benchmark before and after every change; an optimisation without a number is an anecdote.
+
+### 6.6 Testing strategy
+
+- **Shape tests** for every operation, including error cases.
+- **Numerical gradient checks**: for every op, compare the autograd gradient with the central-difference estimate
+  `(L(θ+h) − L(θ−h)) / 2h` for a few random entries; require relative error < 1e-4.
+- **Hand-computed examples**: each layer is tested against numbers worked out on paper (and recorded in the test).
+- **Behavioural tests**: "XOR cannot be learned without a non-linearity", "attention with a causal mask cannot see
+  the future", "no positional embedding ⇒ order invariance" — tests that encode the *concepts* of §2.
+- **End-to-end smoke tests**: overfit one batch; train for 20 steps and assert the loss went down.
+
+### 6.7 C# 15 / .NET 11 features we will use (and why)
+
+.NET 11 is the current LTS release; C# 15 is its default language version. We use language features only when they
+make the educational code *clearer*, never for their own sake:
+
+| Feature | Use |
+|---------|-----|
+| `Span<T>` / `ReadOnlySpan<T>` | Zero-copy slices of tensor data in inner loops. |
+| `Vector<T>` SIMD | Fast dot products in M9. |
+| Collection expressions `[1, 2, 3]` | Readable shape literals (`new Tensor([2, 3])`). |
+| Primary constructors | `Linear(int in, int out)` without boilerplate. |
+| `readonly record struct` for `Shape` | Cheap, immutable shape values. |
+| File-based apps (`dotnet run x.cs`) | Single-file experiments that need no project (used in `experiments/`). |
+| `Random` generic APIs (`NextSingle`, `NextInteger`) | Seeded, reproducible initialisation. |
+
+Features we deliberately avoid: reflection-heavy "clever" code, dynamic, and anything that hides the math.
+
+---
+
+## 7. Decisions log
+
+Short, dated decisions with their rationale. Changed decisions are recorded, not erased.
+
+| ID | Decision | Rationale | Alternatives considered |
+|----|----------|-----------|-------------------------|
+| D-001 | .NET 11 / C# 15, no ML libraries | Current LTS; everything readable; zero dependency risk | TorchSharp, ML.NET — hide the very things we want to learn |
+| D-002 | `float` (32-bit) precision | Simplicity; CPU-friendly; sufficient for 0.8M parameters | `double` (slower, unnecessary), `Half`/`BFloat16` (M10 stretch) |
+| D-003 | Own minimal `Tensor` (flat array + shape), row-major, explicit shapes | M1's whole point is to build it; explicit shapes catch bugs | `System.Numerics.Tensors` package — out of scope for learning; may borrow kernels later |
+| D-004 | Reverse-mode autograd with closures (micrograd style) | Mirrors how backprop is taught; composes verified ops; gradient-checkable | Hand-written backward per layer — error-prone for attention; deferred to M9 as an optimisation exercise |
+| D-005 | `Vector<float>` from the base library for SIMD; no `TensorPrimitives` dependency | `TensorPrimitives` is only in a NuGet package; `Vector<T>` is in-box and sufficient | `System.Numerics.Tensors` 11.0.0 package (also changed shape alignment semantics in .NET 11) |
+| D-006 | xUnit v3 + numerical gradient checks | Standard, fast, good .NET 11 template support | NUnit, MSTest |
+| D-007 | Character-level tokenisation, Tiny Shakespeare corpus | Smallest vocabulary (65), trivial tokenizer, trains in minutes | BPE (more realistic, but a distraction until M10) |
+| D-008 | Dropout = 0 for the first training runs | Clarity: one fewer moving part while debugging | 0.1 as in GPT-2 — introduced in M7 as a discussion topic |
+
+---
+
+## 8. Glossary
+
+| Term | Meaning |
+|------|---------|
+| **Activation** | A non-linear function applied to a neuron's weighted sum (ReLU, GELU). |
+| **Autograd** | Automatic differentiation; here: a recorded computation graph walked backwards to compute gradients. |
+| **Autoregressive** | Generating one token at a time, each step conditioned on everything generated so far. |
+| **Backpropagation** | The chain rule applied in reverse order through the computation graph to obtain gradients. |
+| **Bias** | A per-neuron learned offset added to the weighted sum. |
+| **Causal mask** | Attention mask that forbids looking at future positions. |
+| **Context length** | Maximum number of tokens the model can attend over. |
+| **Cross-entropy** | Loss = mean negative log-probability assigned to the correct next token. |
+| **d_model** | Width of the residual stream; the embedding dimension. |
+| **Embedding** | A learned vector representing a token (or a position). |
+| **Gradient** | The derivative of the loss with respect to a parameter; the direction to move against. |
+| **Layer norm** | Per-position normalisation that keeps activations in a healthy range. |
+| **Logit** | Unnormalised score for a vocabulary entry, before softmax. |
+| **Loss** | A single number measuring how wrong the model is; lower is better. |
+| **Parameter** | A learned weight or bias. "800k parameters" counts these, not attention weights. |
+| **Residual connection** | `x + SubLayer(x)`: a shortcut around a sub-layer that makes deep stacks trainable. |
+| **Softmax** | Turns logits into a probability distribution that sums to 1. |
+| **Temperature** | Divisor applied to logits before softmax; higher = more random sampling. |
+| **Token** | The atomic unit of text the model sees (here: a character). |
+| **Top-k / nucleus** | Sampling filters that keep only the k most probable / the smallest set summing to p tokens. |
+| **Weight (parameter)** | A learned multiplier on a connection between neurons. |
+| **Weight (attention)** | A data-dependent number from the attention softmax; not learned. |
+
+---
+
+## 9. References
+
+**Primary papers**
+
+- Vaswani, A. et al. (2017). [*Attention Is All You Need*](https://arxiv.org/abs/1706.03762). NeurIPS 2017. — The Transformer. §3 is our blueprint.
+- Radford, A. et al. (2019). [*Language Models are Unsupervised Multitask Learners*](https://cdn.openai.com/better-language-models/language_models_are_unsupervised_multitask_learners.pdf). — GPT-2; the decoder-only architecture we copy.
+- Radford, A. et al. (2018). [*Improving Language Understanding by Generative Pre-Training*](https://cdn.openai.com/research-covers/language-unsupervised/language_understanding_paper.pdf). — GPT-1.
+
+**Educational implementations** (the spirit of this project)
+
+- Karpathy, A. [*Neural Networks: Zero to Hero*](https://karpathy.ai/zero-to-hero.html) — especially
+  [*Let's build GPT*](https://www.youtube.com/watch?v=kCc8FmEb1nY) (video), [micrograd](https://github.com/karpathy/micrograd)
+  (autograd in ~100 lines — the model for our M2) and [nanoGPT](https://github.com/karpathy/nanoGPT) (a full GPT in ~300 lines; our M5–M7 reference).
+- Alammar, J. (2018). [*The Illustrated Transformer*](https://jalammar.github.io/illustrated-transformer/). — The best visual explanation.
+- Rush, A. (2018). [*The Annotated Transformer*](https://nlp.seas.harvard.edu/2018/04/03/attention.html). — Line-by-line with commentary.
+- 3Blue1Brown (2024). [*But what is a GPT?*](https://www.youtube.com/watch?v=wjZofJX0v4M) and the follow-ups on attention and training. — Intuition for tokens, embeddings and attention.
+
+**Books**
+
+- Goodfellow, Bengio, Courville (2016). [*Deep Learning*](https://www.deeplearningbook.org/). — Chapters 6 (feed-forward networks) and 8 (optimisation) for the maths.
+- Prince, S. (2023). [*Understanding Deep Learning*](https://udlbook.github.io/udlbook/). — Free online; chapter 12 covers Transformers.
+
+**Platform**
+
+- Microsoft. [*What's new in .NET 11*](https://learn.microsoft.com/en-us/dotnet/core/whats-new/dotnet-11/overview) and
+  [*What's new in C# 15*](https://learn.microsoft.com/en-us/dotnet/csharp/whats-new/csharp-15).
+- Microsoft. [*Tensor shape alignment breaking change*](https://learn.microsoft.com/en-us/dotnet/core/compatibility/core-libraries/11/tensor-shape-alignment) — why we steer clear of the `System.Numerics.Tensors` package (D-005).
+
+**Data**
+
+- [*Tiny Shakespeare*](https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt) — ~1 MB, the standard "first corpus".
