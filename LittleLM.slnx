@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/LittleLM.Cli/LittleLM.Cli.csproj" />
+    <Project Path="src/LittleLM.Core/LittleLM.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/LittleLM.Tests/LittleLM.Tests.csproj" />
+  </Folder>
+</Solution>
