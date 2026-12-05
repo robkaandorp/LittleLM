@@ -1,0 +1,79 @@
+using LittleLM.Core;
+
+namespace LittleLM.Tests;
+
+/// <summary>
+/// Numerical gradient checking: compares every autograd gradient with the central-difference
+/// estimate <c>(L(θ+h) − L(θ−h)) / 2h</c> computed by evaluating the function twice.
+/// </summary>
+/// <remarks>
+/// <para>
+/// A function with a non-scalar output has a Jacobian, not a gradient. To check all of it at once,
+/// the output is dotted with a fixed random vector w, so the scalar loss is <c>L = Σ w·f(x)</c>
+/// and the gradient of x is <c>Jᵀw</c> — every column of the Jacobian contributes.
+/// </para>
+/// <para>
+/// <b>Tolerance.</b> In 32-bit floats a central difference is only accurate to about
+/// <c>ε/h ≈ 1e-7/1e-2 ≈ 1e-5</c> from rounding and <c>h²·f'''/6 ≈ 1e-5</c> from truncation, and
+/// the forward sums add a few ulps of their own. We use <c>h = 1e-2</c> and accept an absolute
+/// error of 2e-3 on values of order 1 — far tighter than any real bug (a wrong derivative is
+/// usually off by 100%), yet honest about float32. The same compromise is made by every ML
+/// framework's gradient checker.
+/// </para>
+/// </remarks>
+internal static class GradientCheck
+{
+    private const float H = 1e-2f;
+    private const float Tolerance = 2e-3f;
+
+    /// <summary>
+    /// Checks the gradients of every element of every input to <paramref name="f"/>.
+    /// The inputs are modified in place (perturbed and restored) and left with their analytic gradients.
+    /// </summary>
+    public static void Check(Func<Tensor[], Tensor> f, params Tensor[] inputs)
+    {
+        foreach (var input in inputs)
+        {
+            input.RequireGrad();
+            input.ZeroGrad();
+        }
+
+        // Analytic gradients: run the function, contract the output with a fixed random vector, backpropagate.
+        var output = f(inputs);
+        var weights = Tensor.Random(output.Shape.ToArray(), new Random(1234));
+        var loss = (output * weights).Sum();
+        loss.Backward();
+
+        foreach (var input in inputs)
+        {
+            Assert.NotNull(input.Grad);
+            for (var i = 0; i < input.Length; i++)
+            {
+                var original = input.Data[i];
+
+                input.Data[i] = original + H;
+                var plus = Loss(f, inputs, weights);
+                input.Data[i] = original - H;
+                var minus = Loss(f, inputs, weights);
+                input.Data[i] = original;
+
+                var numerical = (plus - minus) / (2f * H);
+                var analytic = input.Grad.Data[i];
+                var error = MathF.Abs(numerical - analytic);
+
+                Assert.True(
+                    error <= Tolerance,
+                    $"{input.Describe()}[{i}]: autograd {analytic:G6}, numerical {numerical:G6}, error {error:G3} exceeds {Tolerance}");
+            }
+        }
+    }
+
+    private static float Loss(Func<Tensor[], Tensor> f, Tensor[] inputs, Tensor weights)
+    {
+        using var _ = GradMode.NoGrad();
+        return ((f(inputs) * weights).Sum())[0];
+    }
+
+    /// <summary>A fresh seeded random tensor of the given shape.</summary>
+    public static Tensor Random(int[] shape, int seed, float scale = 1f) => Tensor.Random(shape, new Random(seed), scale);
+}
