@@ -3,7 +3,7 @@
 > A step-by-step reconstruction of a GPT-style language model in C# / .NET 11, for education.
 > This document is the source of truth for *why* and *how* we build what we build. It is updated at every milestone.
 
-**Status:** M0 complete. **Next:** M1 — tensors and math. **Last updated:** milestone 0.
+**Status:** M2 complete. **Next:** M3 — neuron, dense layer, MLP and SGD. **Last updated:** milestone 2.
 
 ---
 
@@ -294,17 +294,53 @@ acceptance criteria are met and this document is updated.
   - `experiments/hello-tensor.cs` shows that a row-major flat array *is* a matrix and that matrix multiplication is
     a grid of dot products — the two ideas M1 formalises in a `Tensor` type.
 
-### M1 — Tensors and math
+### M1 — Tensors and math ✅
 - **Concept:** a tensor is a flat array plus a shape; operations are loops over it.
 - **Deliverables:** `Tensor` (flat `float[]`, `int[]` shape, row-major strides), elementwise add/sub/mul,
   scalar ops, `Sum`/`Mean`/`Max`, transpose, `MatMul` (naive triple loop), numerically stable `Softmax`.
 - **Acceptance:** shape tests for every op; `MatMul` verified against a hand-computed 2×3 · 3×2 example;
   `Softmax` of `[1000, 1000, 1000]` returns `[⅓, ⅓, ⅓]` without overflow.
+- **Outcome (done):** 59 tests green, build clean. Files: `Tensor.cs` (type, indexing, elementwise, reductions),
+  `TensorMath.cs` (matmul, transpose, bias add, softmax), `Format.cs` (debug printing). Experiment:
+  `experiments/matmul-cost.cs`.
+  - **Matmul shapes.** `[m,k]·[k,n]`, matrix·vector, vector·matrix, fully batched `[b,m,k]·[b,k,n]`, and —
+    added because every layer needs it — a batch times one **shared** matrix `[b,m,k]·[k,n]`. Mismatched
+    non-empty batch dimensions are an error (no implicit broadcasting, D-003). Rank-1·rank-1 is refused:
+    that is `Dot`.
+  - **Loop order.** The matmul iterates `i, k, j` instead of the textbook `i, j, k`, so the innermost loop
+    reads B and writes C contiguously. Still a plain triple loop; M9 will benchmark it against SIMD.
+  - **Bias is explicit.** `TensorMath.AddToRows(x, bias)` adds a vector to every last-axis slice. No
+    shape-broadcasting machinery; the design-doc rule held up well.
+  - **Negative axes are rejected.** A first draft treated *any* negative axis in `Sum(axis)` as "reduce
+    everything", so `Sum(-2)` silently behaved like `Sum()`. Caught by a test; now `ShapeException`.
+  - **Hand checks caught two author errors, not code errors.** Expected values for `A·swap` (columns vs. rows)
+    and for one entry of a 2×3·3×2 product were miscomputed on paper; the tests disagreed, the code was right.
+    The lesson is recorded in §6.6: write the hand computation down *in* the test so it can be audited.
+  - **Baseline for M9** (`matmul-cost.cs`, this machine, single thread): ≈1.7 GFLOP/s and ≈8× time per
+    doubling of n, i.e. the expected cubic cost. n=512: ≈157 ms; n=1024: ≈1.2 s.
 
-### M2 — Autograd engine
+### M2 — Autograd engine ✅
 - **Concept:** every operation records its inputs and knows how to propagate a gradient backwards; `Backward()` walks the graph in reverse topological order.
 - **Deliverables:** `Tensor` gains `RequiresGrad`, `Grad`, and a `Backward()` method; operations add, mul, matmul, neg, exp, log, sum, mean, relu, gelu, layernorm, softmax/cross-entropy; a `NoGrad` mode for inference.
 - **Acceptance:** numerical gradient check (central differences) passes for every op and for a composition of them; `y = x·W + b` with `x=[1,2]`, `W=[[1,2],[3,4]]`, `b=[0.5,−0.5]` matches a hand computation.
+- **Outcome (done):** 122 tests green (59 existing + 63 new), build clean. Files: `Autograd/Tensor.Autograd.cs` (graph,
+  `Backward`, `Track`, `GradMode`-aware recording), `Autograd/GradMode.cs`, `Autograd/Functions.cs` (relu, tanh, exp,
+  log, sigmoid, gelu, layer norm, cross-entropy); `TensorMath` (matmul, transpose, bias add, softmax) and the
+  `Tensor` elementwise/reduction ops gained backward passes. Tests: `GradientCheck.cs` (the checker),
+  `GradientCheckTests` (40 derivative checks, incl. an attention-shaped composition and a two-layer MLP),
+  `AutogradTests` (hand-computed gradients, accumulation, NoGrad, deep chains). Experiment:
+  `experiments/autograd-walkthrough.cs` — prints every gradient of a small graph, matches one against the
+  numerical estimate, and fits a line with gradient descent (w → 2.0009, b → 0.99786).
+  - **Bugs the gradient check found in the matmul backward pass** (two of the four shared/batched
+    combinations): a shared `A` times a batched `B` overwrote `A`'s gradient per batch instead of summing;
+    the symmetric case for `B`'s gradient produced one matrix instead of one per batch. Both fixed and
+    pinned by tests `MatMulSharedMatrixTimesBatch` / `MatMulBatchTimesSharedMatrix`.
+  - **A bug the tests found in the engine**: a second `Backward()` on the same graph doubled the leaf
+    gradient because intermediates kept theirs. Now PyTorch semantics (D-016).
+  - **A bug that disabled everything**: the `AsyncLocal` "enabled" flag read as `false` on test threads (D-015).
+  - **`Reshape` was a gradient hole** (D-019). Fixed before attention needs it.
+  - The float32 gradient-check tolerance is 2e-3 absolute with h = 1e-2, not 1e-4 (D-017). GELU uses the
+    GPT-2 tanh form because .NET has no `erf` (D-018).
 
 ### M3 — Neuron → dense layer → MLP
 - **Concept:** a layer is a matrix multiplication with a bias; an MLP is layers interleaved with non-linearities; training is gradient descent on a loss.
@@ -375,7 +411,7 @@ Directory.Build.props             # shared settings: net11.0, C# latest, nullabl
 global.json                       # pins the .NET 11 SDK and the Microsoft.Testing.Platform test runner
 src/LittleLM.Core/                # the library: everything educational
   Tensors/      Tensor.cs, TensorOps.cs, Shape.cs
-  Autograd/     Node.cs, Ops.cs, Grad.cs
+  Autograd/     Tensor.Autograd.cs, GradMode.cs, Functions.cs
   Layers/       Linear.cs, Embedding.cs, LayerNorm.cs, Attention.cs, TransformerBlock.cs, Mlp.cs
   Model/        Gpt.cs, GptConfig.cs
   Training/     Loss.cs, Optimizer.cs (Sgd, AdamW), Trainer.cs, DataLoader.cs, Checkpoint.cs
@@ -403,10 +439,14 @@ public sealed class Tensor
     public Tensor(int[] shape, float[] data) { … } // validates product(shape) == data.Length
 
     public float this[params int[] indices] { get; set; }   // row-major index computation
-    public Tensor Reshape(params int[] shape);              // same data, new shape
-    public Tensor T { get; }                                // transpose (2-D only, initially)
+    public Tensor Reshape(params int[] shape);              // same storage, new shape (a view)
+    // TensorMath.Transpose(t), TensorMath.MatMul(a, b), TensorMath.AddToRows(x, bias), TensorMath.Softmax(x)
 }
 ```
+
+As built (M1): see `src/LittleLM.Core/Tensor.cs` and `TensorMath.cs`. Differences from the sketch above: `Data` is
+get-only, reductions return shape `[1]` instead of a scalar (D-012), there are no negative axes (D-013), and
+`Reshape` shares storage with its source (documented and tested).
 
 Design notes:
 
@@ -425,42 +465,39 @@ We use **reverse-mode automatic differentiation with a tape of closures**, in th
 each output tensor remembers its inputs and a closure that, given `∂L/∂output`, adds its contribution to `∂L/∂input`.
 
 ```csharp
-public sealed class Tensor
+public sealed partial class Tensor
 {
-    public bool RequiresGrad { get; init; }
-    public Tensor? Grad { get; set; }          // same shape as Data; accumulated by Backward
-    internal List<(Tensor Input, Action<Tensor> Backward)> Parents { get; } = new();
-    internal Action<Tensor>? BackwardFn { get; set; }
+    public bool RequiresGrad { get; }              // on for parameters (RequireGrad()) and every result computed from them
+    public Tensor? Grad { get; }                   // ∂L/∂this, same shape as Data; filled by Backward()
+    private List<Tensor>? _parents;                // the inputs this tensor was computed from (those that require grad)
+    private Action? _backward;                     // reads Grad and adds each input's share to the input's Grad
 
-    public void Backward()                       // seeds Grad with ones and walks the graph in reverse topological order
+    public void Backward();                        // seeds Grad with 1 and calls every _backward in reverse topological order
+    public void ZeroGrad();                        // clears Grad (an optimiser calls this after each update)
+    public Tensor Detach();                        // same values, no history
 }
+
+// Inside an operation (here: elementwise multiplication):
+var result = new Tensor(_shape); /* … forward loop … */
+return Tensor.Track(result, [a, b], static (self, x, y) =>
+{
+    x.AddGrad(self.Grad! * y);                     // ∂(ab)/∂a = b
+    y.AddGrad(self.Grad! * x);                     // ∂(ab)/∂b = a
+});
 ```
 
-Why this design rather than hand-written backward passes:
+As built (M2), in `Autograd/Tensor.Autograd.cs`: `Track` does nothing and allocates nothing when grad
+recording is off or no input requires grad. `Backward()` runs under `NoGrad` so that backward passes may
+reuse the forward operations (the matmul gradient *is* a matmul). It clears the gradients of intermediate
+nodes first and lets leaves accumulate, exactly like PyTorch (D-016). The topological walk is iterative,
+so a 20,000-operation chain cannot overflow the stack (tested).
 
-- It mirrors **exactly** how backprop is explained on a whiteboard: each op has a local rule, and the chain rule
-  glues them together. Reading `Ops.MatMul` shows both the forward formula and its derivative side by side.
-- Attention's backward pass is intricate. Hand-writing it is a source of silent bugs; composing it from verified
-  primitive ops is far more reliable, and the numerical gradient check (M2) catches mistakes immediately.
-- The cost is performance (allocations and delegate calls). We accept that; M9 shows where the time goes and what
-  fused kernels would buy. For a model of 0.8M parameters on CPU this is adequate.
-
-Each op is implemented as `static Tensor Ops.X(Tensor a, Tensor b)` with this shape:
-
-```csharp
-public static Tensor Mul(Tensor a, Tensor b)
-{
-    var out_ = Tensor.Elementwise(a, b, (x, y) => x * y);
-    if (a.RequiresGrad || b.RequiresGrad)
-        out_.BackwardFn = g => { a.AddGrad(g * b); b.AddGrad(g * a); };   // ∂(ab)/∂a = b, ∂(ab)/∂b = a
-    return out_;
-}
-}
-```
-
-The gradient rules we will need (and verify): add (pass-through), mul (swap), matmul (`dA = dC·Bᵀ`, `dB = Aᵀ·dC`),
-sum (broadcast ones), mean (ones / N), relu (mask), exp (`exp(x)`), log (`1/x`), softmax/cross-entropy (fused: `p − y`),
-layer-norm (the standard two-term formula), embedding (scatter-add into the table).
+The gradient rules we need are all implemented and verified by `GradientCheckTests`: add/sub (pass-through,
+negated), mul (swap), div (quotient rule), matmul (`dA = dC·Bᵀ`, `dB = Aᵀ·dC`, in every batch/shared
+combination), transpose (transpose), reshape (reshape), sum/mean (expand along the axis), bias add
+(sum over rows), relu (mask), tanh (`1 − y²`), exp (`y`), log (`1/x`), gelu (composed from the previous
+ones), softmax (`p·(g − Σg·p)`), cross-entropy (`(p − onehot)/N`), layer-norm (the two-term formula).
+Not yet needed: embedding (scatter-add into the table) — it arrives with M4.
 
 ### 6.4 Numerics
 
@@ -487,7 +524,8 @@ layer-norm (the standard two-term formula), embedding (scatter-add into the tabl
 
 - **Shape tests** for every operation, including error cases.
 - **Numerical gradient checks**: for every op, compare the autograd gradient with the central-difference estimate
-  `(L(θ+h) − L(θ−h)) / 2h` for a few random entries; require relative error < 1e-4.
+  `(L(θ+h) − L(θ−h)) / 2h` for *every* element of every input; with `h = 1e-2` require an absolute error below
+2e-3 on values of order 1 (D-017 explains why float32 does not allow the 1e-4 first written here).
 - **Hand-computed examples**: each layer is tested against numbers worked out on paper (and recorded in the test).
 - **Behavioural tests**: "XOR cannot be learned without a non-linearity", "attention with a causal mask cannot see
   the future", "no positional embedding ⇒ order invariance" — tests that encode the *concepts* of §2.
@@ -529,6 +567,14 @@ Short, dated decisions with their rationale. Changed decisions are recorded, not
 | D-009 | `.slnx` solution format | Default of the .NET 11 SDK; readable XML; supported by Visual Studio 2026 | Classic `.sln` (`dotnet new sln --format sln`) — only if an older tool needs it |
 | D-010 | Warnings as errors (`Directory.Build.props`) | Educational code should be exemplary; analyzers caught a real bug on day one (CA2014) | Default (warnings ignored) — too easy to let rot in |
 | D-011 | One tiny real primitive in Core at M0 (`VectorMath.Dot`) instead of an empty library | The test project needs a real anchor; the dot product is the primitive everything else builds on | A placeholder type — would be deleted anyway |
+| D-012 | `Tensor` has no rank-0 tensors: reductions over everything return shape `[1]` | Keeps indexing and stride code free of special cases; a scalar is a length-1 tensor | Rank-0 scalars — more faithful to NumPy, more edge cases to explain |
+| D-013 | Negative axes are errors, never "count from the end" | A silent `Sum(-2)` == `Sum()` bug in the first draft; explicit is better | NumPy-style negative indexing — convenient, but one more thing to misread |
+| D-014 | Matmul allows a batched operand times one shared 2-D matrix, nothing else implicit | It is the exact shape of every linear layer (`[B,T,d]·[d,d']`); anything more is broadcasting | Full NumPy broadcasting — out of scope, hides shape bugs |
+| D-015 | `GradMode` stores "disabled", not "enabled" | An `AsyncLocal<T>` only has its initialiser's value in the execution context that ran the initialiser; an "enabled by default" flag read as `false` on the test runner's threads and silently switched off all gradient recording | A plain static `bool` — would not flow across `await` |
+| D-016 | `Backward()` clears gradients of intermediate nodes, leaves accumulate until `ZeroGrad()` | Second pass must reproduce the first; parameters need accumulation across micro-batches later. Same semantics as PyTorch | Always accumulate everywhere — a second `Backward()` doubled the leaf gradient (caught by a test) |
+| D-017 | Gradient checks: `h = 1e-2`, absolute tolerance 2e-3, in float32 | Rounding error ≈ ε/h ≈ 1e-5 and truncation ≈ h² ≈ 1e-5 bound what float32 central differences can show; a wrong derivative is off by ~100%, so this still catches every real bug | The 1e-4 relative tolerance first written down — not achievable in float32 |
+| D-018 | GELU in its tanh form, composed from tracked primitives | .NET has no `erf`; the GPT-2 paper itself uses the tanh form; composing it means its derivative comes from the chain rule with no hand-derived formula | An `erf` approximation and a hand-written derivative |
+| D-019 | `Reshape` is a gradient-tracked view | Otherwise a reshape in the middle of a graph silently cuts the gradient (attention needs reshapes in M5) | Untracked view, as first written in M1 |
 
 ---
 

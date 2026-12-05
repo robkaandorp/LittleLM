@@ -38,8 +38,8 @@ deliverables and acceptance criteria for each are in the [design document](docs/
 | # | Milestone | What you will learn |
 |---|-----------|---------------------|
 | M0 | ✅ Project scaffold | Solution layout, test project, file-based experiments |
-| M1 | Tensors & math | Shapes, strides, elementwise ops, matrix multiplication, softmax |
-| M2 | Autograd engine | Computation graphs, reverse-mode differentiation, chain rule |
+| M1 | ✅ Tensors & math | Shapes, strides, elementwise ops, matrix multiplication, softmax |
+| M2 | ✅ Autograd engine | Computation graphs, reverse-mode differentiation, chain rule |
 | M3 | Neuron → dense layer → MLP | Weights, biases, activations, why non-linearity matters, SGD |
 | M4 | Tokens & embeddings | Tokenization, learned lookup tables, positional information |
 | M5 | Attention | Queries, keys, values, causal masking, multi-head attention |
@@ -49,7 +49,7 @@ deliverables and acceptance criteria for each are in the [design document](docs/
 | M9 | Performance | SIMD with `Vector<T>`, allocations, parallelism, profiling |
 | M10 | Stretch goals | Checkpoint import, evaluation, KV cache, mixed precision |
 
-**Current status: M0 done — project scaffold.** Next up: M1, tensors and math.
+**Current status: M2 done — autograd engine.** Next up: M3, neurons, dense layers and a trainable MLP.
 
 ## Project layout
 
