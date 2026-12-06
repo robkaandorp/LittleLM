@@ -1,0 +1,106 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  LittleLM — Explainer diagram: multi-head self-attention (milestone M5).
+  Shapes are the ones in src/LittleLM.Core/Layers/Attention.cs, MultiHeadAttention.ForwardWithWeights.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 520" width="1200" height="520" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#37474f"/>
+    </marker>
+    <style>
+      .title { font-size: 22px; font-weight: 600; fill: #102027; }
+      .small { font-size: 11px; fill: #546e7a; text-anchor: middle; }
+      .note  { font-size: 12px; fill: #546e7a; font-style: italic; }
+      .start { text-anchor: start; }
+      .end   { text-anchor: end; }
+      .head  { font-size: 14px; font-weight: 600; fill: #263238; }
+      .mono  { font-size: 12px; fill: #263238; font-family: Consolas, Menlo, monospace; }
+      .cell  { stroke: #90a4ae; stroke-width: 1; }
+      .arrow { stroke: #37474f; stroke-width: 1.6; fill: none; marker-end: url(#arrow); }
+    </style>
+  </defs>
+
+  <rect width="1200" height="520" fill="#ffffff"/>
+
+  <!-- ======================================================= header -->
+  <text x="40" y="40" class="title">Multi-head self-attention — several small attentions in parallel, then mixed</text>
+  <text x="40" y="64" class="note">Example shapes: batch B (not drawn), context T = 2 tokens, d_model = 6, n_heads = 3, d_head = d_model / n_heads = 2</text>
+
+  <!-- ======================================================= input -->
+  <text x="60" y="102" class="small start">the input, one row per token</text>
+  <rect x="60" y="110" width="144" height="48" fill="#fff3e0" stroke="#fb8c00"/>
+  <line x1="60" y1="134" x2="204" y2="134" stroke="#fb8c00"/>
+  <line x1="84" y1="110" x2="84" y2="158" stroke="#ffe0b2"/>
+  <line x1="108" y1="110" x2="108" y2="158" stroke="#ffe0b2"/>
+  <line x1="132" y1="110" x2="132" y2="158" stroke="#ffe0b2"/>
+  <line x1="156" y1="110" x2="156" y2="158" stroke="#ffe0b2"/>
+  <line x1="180" y1="110" x2="180" y2="158" stroke="#ffe0b2"/>
+  <text x="132" y="176" class="small">x  [B, T, d_model]</text>
+
+  <path d="M204,134 L236,134" class="arrow"/>
+
+  <!-- ======================================================= projections -->
+  <rect x="240" y="104" width="190" height="60" fill="#eceff1" stroke="#78909c" rx="4"/>
+  <text x="335" y="124" class="mono" text-anchor="middle">q = x·W_q + b_q</text>
+  <text x="335" y="142" class="mono" text-anchor="middle">k = x·W_k + b_k</text>
+  <text x="335" y="160" class="mono" text-anchor="middle">v = x·W_v + b_v</text>
+  <text x="335" y="180" class="small">each [B, T, d_model]: all heads. slices side by side</text>
+
+  <!-- ======================================================= split into heads -->
+  <path d="M430,134 L462,140" class="arrow"/>
+  <path d="M430,134 L462,212" class="arrow"/>
+  <path d="M430,134 L462,284" class="arrow"/>
+  <text x="446" y="84" class="small start">split the width into n_heads slices of d_head:</text>
+  <text x="446" y="97" class="small start">Reshape [B,T,H,d_head], then Transpose(1,2) → [B,H,T,d_head]</text>
+
+  <rect x="466" y="108" width="300" height="64" fill="#e3f2fd" stroke="#1e88e5" rx="4"/>
+  <text x="478" y="126" class="head start">head 0</text>
+  <text x="478" y="144" class="mono start">softmax(q₀·k₀ᵀ / √d_head) · v₀</text>
+  <rect x="466" y="180" width="300" height="64" fill="#e8f5e9" stroke="#43a047" rx="4"/>
+  <text x="478" y="198" class="head start">head 1</text>
+  <text x="478" y="216" class="mono start">softmax(q₁·k₁ᵀ / √d_head) · v₁</text>
+  <rect x="466" y="252" width="300" height="64" fill="#fff8e1" stroke="#f9a825" rx="4"/>
+  <text x="478" y="270" class="head start">head 2</text>
+  <text x="478" y="288" class="mono start">softmax(q₂·k₂ᵀ / √d_head) · v₂</text>
+  <text x="478" y="162" class="small start">its own scores [B, T, T] and weights → output [B, T, d_head]</text>
+  <text x="478" y="234" class="small start">its own scores [B, T, T] and weights → output [B, T, d_head]</text>
+  <text x="478" y="306" class="small start">its own scores [B, T, T] and weights → output [B, T, d_head]</text>
+  <text x="466" y="338" class="note start">Each head sees only d_head = 2 numbers per position — 3 heads of width 2 cost the same as 1 head of width 6.</text>
+
+  <!-- ======================================================= concatenate -->
+  <path d="M766,140 L820,156" class="arrow"/>
+  <path d="M766,212 L820,160" class="arrow"/>
+  <path d="M766,284 L820,164" class="arrow"/>
+  <text x="826" y="108" class="small start">concatenate: Transpose(1, 2), then Reshape</text>
+  <text x="826" y="121" class="small start">→ [B, T, H · d_head]</text>
+  <rect x="826" y="136" width="144" height="48" fill="#ffffff" stroke="#90a4ae"/>
+  <rect x="826" y="136" width="48" height="24" fill="#e3f2fd" class="cell"/>
+  <rect x="874" y="136" width="48" height="24" fill="#e8f5e9" class="cell"/>
+  <rect x="922" y="136" width="48" height="24" fill="#fff8e1" class="cell"/>
+  <rect x="826" y="160" width="48" height="24" fill="#e3f2fd" class="cell"/>
+  <rect x="874" y="160" width="48" height="24" fill="#e8f5e9" class="cell"/>
+  <rect x="922" y="160" width="48" height="24" fill="#fff8e1" class="cell"/>
+  <text x="850" y="152" class="small">head 0</text>
+  <text x="898" y="152" class="small">head 1</text>
+  <text x="946" y="152" class="small">head 2</text>
+  <text x="850" y="176" class="small">…</text>
+  <text x="898" y="176" class="small">…</text>
+  <text x="946" y="176" class="small">…</text>
+  <text x="898" y="214" class="small">one row per token, width d_model</text>
+
+  <path d="M970,160 L1000,160" class="arrow"/>
+
+  <!-- ======================================================= output projection -->
+  <rect x="1004" y="136" width="150" height="48" fill="#e0f2f1" stroke="#00897b" rx="4"/>
+  <text x="1079" y="156" class="mono" text-anchor="middle">· W_o + b_o</text>
+  <text x="1079" y="174" class="mono" text-anchor="middle">→ [B, T, d_model]</text>
+  <text x="1004" y="200" class="small start">the output projection mixes what</text>
+  <text x="1004" y="213" class="small start">the heads found into one vector</text>
+
+  <!-- ======================================================= footer -->
+  <text x="40" y="380" class="note">Why heads instead of one wide attention? With one head, every position gets a single weighted average of the past. With several, position i can take several different averages at once —</text>
+  <text x="40" y="398" class="note">one head can learn to look at the previous token, another at the first token, another at a repeated token — and the output projection learns how to combine them.</text>
+  <text x="40" y="428" class="note">In the copy-the-previous-token experiment (experiments/attention.cs) the single head learns exactly one pattern: all its weight on position t − 1. With 4 untrained heads the experiment shows</text>
+  <text x="40" y="446" class="note">four different noisy patterns that share only one property: the zeros above the diagonal. What a head looks at is not designed; it is what reduced the loss.</text>
+</svg>

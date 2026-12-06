@@ -1,0 +1,182 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  LittleLM — Explainer diagram: scaled dot-product attention (milestone M5).
+  Open this file in a browser, or in an editor with an SVG preview (VS Code: the "SVG Preview" extension).
+  Every number is the one in tests/LittleLM.Tests/AttentionTests.cs, HandComputedSingleHead,
+  so the picture, the code and the test tell the same story.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 700" width="1200" height="700" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#37474f"/>
+    </marker>
+    <pattern id="hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="6" height="6" fill="#ffebee"/>
+      <line x1="0" y1="0" x2="0" y2="6" stroke="#ef9a9a" stroke-width="2"/>
+    </pattern>
+    <style>
+      .title { font-size: 22px; font-weight: 600; fill: #102027; }
+      .stage { font-size: 15px; font-weight: 600; fill: #263238; }
+      .sym   { font-size: 16px; font-weight: 600; fill: #263238; text-anchor: middle; font-family: Consolas, Menlo, monospace; }
+      .small { font-size: 11px; fill: #546e7a; text-anchor: middle; }
+      .note  { font-size: 12px; fill: #546e7a; font-style: italic; }
+      .step  { font-size: 12px; fill: #37474f; font-weight: 600; }
+      .num   { font-size: 13px; fill: #263238; text-anchor: middle; font-family: Consolas, Menlo, monospace; }
+      .numm  { font-size: 12px; fill: #b71c1c; text-anchor: middle; font-family: Consolas, Menlo, monospace; }
+      .cell   { stroke: #90a4ae; stroke-width: 1; }
+      .cellq  { fill: #e3f2fd; }
+      .cellk  { fill: #e8f5e9; }
+      .cellv  { fill: #fff8e1; }
+      .cells  { fill: #eceff1; }
+      .cellw  { fill: #ede7f6; }
+      .cello  { fill: #e0f2f1; }
+      .arrow  { stroke: #37474f; stroke-width: 1.6; fill: none; marker-end: url(#arrow); }
+      .start { text-anchor: start; }
+      .end { text-anchor: end; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="700" fill="#ffffff"/>
+
+  <!-- ======================================================= header -->
+  <text x="40" y="40" class="title">Scaled dot-product attention — one head, two tokens, numbers you can check by hand</text>
+  <text x="40" y="64" class="note">output = softmax( (q·kᵀ / √d_head) with the future masked ) · v       ·       rows are query positions i (who is looking), columns are key positions j (who is looked at)</text>
+
+  <!-- ======================================================= stage 1: three views of each position -->
+  <text x="40" y="106" class="stage">1. Three views of every position, computed from the same input x</text>
+
+  <!-- x: one row per token -->
+  <text x="60" y="124" class="small start">x: one row per token, width d_model —</text>
+  <text x="60" y="137" class="small start">token embedding + position embedding</text>
+  <rect x="60" y="142" width="72" height="72" fill="#fff3e0" stroke="#fb8c00" rx="4"/>
+  <line x1="60" y1="178" x2="132" y2="178" stroke="#90a4ae"/>
+  <text x="96" y="165" class="small">x₀ = token 0</text>
+  <text x="96" y="201" class="small">x₁ = token 1</text>
+
+  <!-- x feeds all three projections -->
+  <path d="M132,160 L196,178" class="arrow"/>
+  <path d="M132,178 L196,298" class="arrow"/>
+  <path d="M132,196 L196,418" class="arrow"/>
+
+  <!-- projections -->
+  <rect x="200" y="156" width="96" height="44" fill="#eceff1" stroke="#78909c" rx="4"/>
+  <text x="248" y="174" class="sym">W_q</text>
+  <text x="248" y="191" class="small">d_model × d_head</text>
+
+  <rect x="200" y="276" width="96" height="44" fill="#eceff1" stroke="#78909c" rx="4"/>
+  <text x="248" y="294" class="sym">W_k</text>
+  <text x="248" y="311" class="small">d_model × d_head</text>
+
+  <rect x="200" y="396" width="96" height="44" fill="#eceff1" stroke="#78909c" rx="4"/>
+  <text x="248" y="414" class="sym">W_v</text>
+  <text x="248" y="431" class="small">d_model × d_head</text>
+
+  <path d="M296,178 L346,178" class="arrow"/>
+  <path d="M296,298 L346,298" class="arrow"/>
+  <path d="M296,418 L346,418" class="arrow"/>
+
+  <!-- q: one number per token (d_head = 1) -->
+  <rect x="350" y="142" width="36" height="36" class="cell cellq"/>
+  <rect x="350" y="178" width="36" height="36" class="cell cellq"/>
+  <text x="368" y="165" class="num">1</text>
+  <text x="368" y="201" class="num">ln 2</text>
+  <text x="368" y="230" class="small">q  [T × d_head]</text>
+  <text x="368" y="244" class="small">what position i is looking for</text>
+
+  <!-- k -->
+  <rect x="350" y="262" width="36" height="36" class="cell cellk"/>
+  <rect x="350" y="298" width="36" height="36" class="cell cellk"/>
+  <text x="368" y="285" class="num">1</text>
+  <text x="368" y="321" class="num">0</text>
+  <text x="368" y="350" class="small">k  [T × d_head]</text>
+  <text x="368" y="364" class="small">what position j advertises</text>
+
+  <!-- v: the values are wider (d_head = 2 here); their width is the output width -->
+  <rect x="350" y="382" width="36" height="36" class="cell cellv"/>
+  <rect x="386" y="382" width="36" height="36" class="cell cellv"/>
+  <rect x="350" y="418" width="36" height="36" class="cell cellv"/>
+  <rect x="386" y="418" width="36" height="36" class="cell cellv"/>
+  <text x="368" y="405" class="num">10</text>
+  <text x="404" y="405" class="num">20</text>
+  <text x="368" y="441" class="num">30</text>
+  <text x="404" y="441" class="num">40</text>
+  <text x="386" y="470" class="small">v  [T × d_head]</text>
+  <text x="386" y="484" class="small">what position j passes on if it is looked at</text>
+
+  <!-- q and k meet in the scores -->
+  <text x="560" y="190" class="note" text-anchor="middle">k is turned sideways (transposed), so that</text>
+  <text x="560" y="204" class="note" text-anchor="middle">every query meets every key in a dot product</text>
+  <path d="M386,178 C480,178 480,236 540,244" class="arrow"/>
+  <path d="M386,298 C480,298 480,258 540,250" class="arrow"/>
+  <rect x="548" y="216" width="120" height="60" fill="#ffffff" stroke="#78909c" stroke-dasharray="4 3" rx="6"/>
+  <text x="608" y="241" class="sym">q · kᵀ / √d_head</text>
+  <text x="608" y="263" class="small">one dot product per (i, j) pair</text>
+  <path d="M668,246 L702,246" class="arrow"/>
+
+  <!-- scores -->
+  <text x="710" y="206" class="small start">scores [T × T] = q·kᵀ / √d_head    (1/√1 = 1 here, because d_head = 1)</text>
+  <rect x="710" y="220" width="36" height="36" class="cell cells"/>
+  <rect x="746" y="220" width="36" height="36" class="cell cells"/>
+  <rect x="710" y="256" width="36" height="36" class="cell cells"/>
+  <rect x="746" y="256" width="36" height="36" class="cell cells"/>
+  <text x="728" y="243" class="num">1</text>
+  <text x="764" y="243" class="num">0</text>
+  <text x="728" y="279" class="num">ln 2</text>
+  <text x="764" y="279" class="num">0</text>
+  <text x="792" y="243" class="small start">← row 0: token 0's query against both keys</text>
+  <text x="792" y="279" class="small start">← row 1: token 1's query against both keys</text>
+  <text x="792" y="299" class="small start">bigger score = "more relevant"</text>
+
+  <!-- ======================================================= stage 2: mask, normalise, gather -->
+  <text x="40" y="520" class="stage">2. Mask the future, normalise every row, gather the values</text>
+  <path d="M746,292 L746,540" class="arrow"/>
+  <text x="754" y="420" class="note start">the scores go down, row by row</text>
+
+  <!-- masked scores -->
+  <text x="738" y="536" class="step end">mask the future</text>
+  <rect x="710" y="548" width="36" height="36" class="cell cells"/>
+  <rect x="746" y="548" width="36" height="36" class="cell" fill="url(#hatch)"/>
+  <rect x="710" y="584" width="36" height="36" class="cell cells"/>
+  <rect x="746" y="584" width="36" height="36" class="cell cells"/>
+  <text x="728" y="571" class="num">1</text>
+  <text x="764" y="571" class="numm">−∞</text>
+  <text x="728" y="607" class="num">ln 2</text>
+  <text x="764" y="607" class="num">0</text>
+  <text x="746" y="636" class="small">future keys → −∞</text>
+
+  <path d="M782,566 L816,566" class="arrow"/>
+
+  <!-- weights -->
+  <text x="822" y="536" class="step">softmax per row</text>
+  <rect x="822" y="548" width="36" height="36" class="cell cellw"/>
+  <rect x="858" y="548" width="36" height="36" class="cell cellw"/>
+  <rect x="822" y="584" width="36" height="36" class="cell cellw"/>
+  <rect x="858" y="584" width="36" height="36" class="cell cellw"/>
+  <text x="840" y="571" class="num">1</text>
+  <text x="876" y="571" class="num">0</text>
+  <text x="840" y="607" class="num">2/3</text>
+  <text x="876" y="607" class="num">1/3</text>
+  <text x="858" y="636" class="small">each row sums to 1</text>
+
+  <path d="M894,566 L928,566" class="arrow"/>
+
+  <!-- output = weights · v -->
+  <text x="934" y="536" class="step">output = weights · v</text>
+  <rect x="934" y="548" width="72" height="36" class="cell cello"/>
+  <rect x="1006" y="548" width="72" height="36" class="cell cello"/>
+  <rect x="934" y="584" width="72" height="36" class="cell cello"/>
+  <rect x="1006" y="584" width="72" height="36" class="cell cello"/>
+  <text x="970" y="571" class="num">10</text>
+  <text x="1042" y="571" class="num">20</text>
+  <text x="970" y="607" class="num">50/3</text>
+  <text x="1042" y="607" class="num">80/3</text>
+  <text x="1006" y="636" class="small">row 1 = ⅔·[10, 20] + ⅓·[30, 40]</text>
+
+  <!-- the values bypass the scores -->
+  <path d="M422,418 C560,418 800,470 930,544" class="arrow"/>
+  <text x="880" y="492" class="note" text-anchor="middle">the values never enter the scores: the weights only decide how much of each v_j to take</text>
+
+  <!-- ======================================================= footer -->
+  <text x="40" y="668" class="note">Row 0 has nothing before it and can only look at itself, so its weights are [1, 0] whatever the scores were. Row 1 looks ⅔ at token 0 and ⅓ at itself.</text>
+  <text x="40" y="686" class="note">Run several of these in parallel on slices of the width and you have multi-head attention (multi-head-attention.svg); wrap it in a block with a shortcut around it and you have the heart of a GPT (M6).</text>
+</svg>
