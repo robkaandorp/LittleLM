@@ -183,4 +183,100 @@ public sealed class TensorMathTests
         Assert.Throws<ShapeException>(() => TensorMath.AddToRows(x, Tensor.Of(1f, 2f)));
         Assert.Throws<ShapeException>(() => TensorMath.AddToRows(x, new Tensor(1, 3)));
     }
+
+    // ------------------------------------------------------------ general transpose and causal mask (M5)
+
+    [Fact]
+    public void TransposeSwapsTheChosenAxesOnly()
+    {
+        // T[b, i, j] = 100·b + 10·i + j, shape [2, 3, 4]. Swapping axes 0 and 2 gives shape [4, 3, 2]
+        // with result[j, i, b] = T[b, i, j], e.g. result[3, 2, 1] = T[1, 2, 3] = 100 + 20 + 3 = 123.
+        var t = new Tensor(2, 3, 4);
+        for (var b = 0; b < 2; b++)
+        {
+            for (var i = 0; i < 3; i++)
+            {
+                for (var j = 0; j < 4; j++)
+                {
+                    t[b, i, j] = 100 * b + 10 * i + j;
+                }
+            }
+        }
+
+        var r = TensorMath.Transpose(t, 0, 2);
+
+        Assert.Equal(new[] { 4, 3, 2 }, r.Shape.ToArray());
+        Assert.Equal(123f, r[3, 2, 1]);
+        Assert.Equal(1f, r[1, 0, 0]);
+        Assert.Equal(112f, r[2, 1, 1]);   // T[1, 1, 2] = 100 + 10 + 2
+    }
+
+    [Fact]
+    public void TransposeOfTwoAxesAgreesWithTheMatrixTranspose()
+    {
+        var r = TensorMath.Transpose(A, 0, 1);
+
+        Assert.Equal(TensorMath.Transpose(A).Data, r.Data);
+    }
+
+    [Fact]
+    public void TransposeLastTwoAxesIsWhatAttentionNeeds()
+    {
+        // [b, t, d] → [b, d, t]: value [b, t, d] moves to [b, d, t]. Row-major data 0..5 for [1, 2, 3].
+        var t = new Tensor(1, 2, 3);
+        for (var i = 0; i < 6; i++)
+        {
+            t.Data[i] = i;
+        }
+
+        var r = TensorMath.Transpose(t, 1, 2);
+
+        Assert.Equal(new[] { 1, 3, 2 }, r.Shape.ToArray());
+        Assert.Equal(new float[] { 0, 3, 1, 4, 2, 5 }, r.Data);
+    }
+
+    [Fact]
+    public void TransposeRejectsBadAxes()
+    {
+        var t = new Tensor(2, 3, 4);
+
+        Assert.Throws<ShapeException>(() => TensorMath.Transpose(t, 0, 0));
+        Assert.Throws<ShapeException>(() => TensorMath.Transpose(t, 1, 3));
+        Assert.Throws<ShapeException>(() => TensorMath.Transpose(t, -1, 0));
+    }
+
+    [Fact]
+    public void CausalMaskKeepsTheLowerTriangleAndBlanksTheRest()
+    {
+        // A [3, 3] and a batched [2, 2, 2]: every entry with key > query becomes −∞, all others are kept.
+        var s = Tensor.FromRows([1f, 2f, 3f], [4f, 5f, 6f], [7f, 8f, 9f]);
+
+        var m = TensorMath.ApplyCausalMask(s);
+
+        Assert.Equal(new[] { 1f, float.NegativeInfinity, float.NegativeInfinity, 4f, 5f, float.NegativeInfinity, 7f, 8f, 9f }, m.Data);
+
+        var batched = new Tensor(2, 2, 2);
+        batched.Data.AsSpan().Fill(1f);
+        batched[1, 0, 1] = 7f;   // a masked entry: must be blanked whatever its value
+        var bm = TensorMath.ApplyCausalMask(batched);
+        Assert.Equal(new float[] { 1f, float.NegativeInfinity, 1f, 1f }, bm.Data.AsSpan(0, 4).ToArray());
+        Assert.Equal(new float[] { 1f, float.NegativeInfinity, 1f, 1f }, bm.Data.AsSpan(4, 4).ToArray());
+    }
+
+    [Fact]
+    public void CausalMaskRejectsNonSquareScores()
+    {
+        Assert.Throws<ShapeException>(() => TensorMath.ApplyCausalMask(new Tensor(2, 3)));
+        Assert.Throws<ShapeException>(() => TensorMath.ApplyCausalMask(Tensor.Of(1f)));
+    }
+
+    [Fact]
+    public void MaskedEntriesGetNoGradientAndKeptEntriesPassTheirsThrough()
+    {
+        var s = Tensor.FromRows([1f, 2f, 3f], [4f, 5f, 6f], [7f, 8f, 9f]).RequireGrad();
+
+        TensorMath.ApplyCausalMask(s).Backward();   // loss = sum of the (finite) entries
+
+        Assert.Equal(new float[] { 1f, 0f, 0f, 1f, 1f, 0f, 1f, 1f, 1f }, s.Grad!.Data);
+    }
 }

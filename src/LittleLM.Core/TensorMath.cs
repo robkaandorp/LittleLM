@@ -329,6 +329,107 @@ public static class TensorMath
     }
 
     /// <summary>
+    /// Swaps two axes of a tensor — the general transpose. For a 2-D tensor <c>Transpose(t, 0, 1)</c>
+    /// is the ordinary transpose above; attention (M5) uses it on 4-D tensors, e.g. to turn a batch of
+    /// key matrices <c>[B, H, T, d]</c> into <c>[B, H, d, T]</c> so that <c>q · kᵀ</c> is a matmul.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The result has the two dimensions exchanged and <c>result[…, i, …, j, …] = t[…, j, …, i, …]</c>
+    /// with i at <paramref name="axisA"/> and j at <paramref name="axisB"/>. It is a full copy, not a
+    /// view: LittleLM tensors are dense row-major arrays, which is what keeps every later loop simple.
+    /// </para>
+    /// <para>
+    /// <b>Backward pass.</b> Swapping axes twice is the identity, so the incoming gradient is swapped
+    /// back the same way.
+    /// </para>
+    /// </remarks>
+    public static Tensor Transpose(Tensor a, int axisA, int axisB)
+    {
+        if ((uint)axisA >= (uint)a.Rank || (uint)axisB >= (uint)a.Rank || axisA == axisB)
+        {
+            throw new ShapeException($"Transpose: axes {axisA} and {axisB} must be distinct and in 0..{a.Rank - 1} for rank {a.Rank}.");
+        }
+
+        var inShape = a.Shape;
+        var outShape = new int[a.Rank];
+        for (var d = 0; d < a.Rank; d++)
+        {
+            outShape[d] = inShape[d == axisA ? axisB : d == axisB ? axisA : d];
+        }
+
+        var result = new Tensor(outShape);
+        var inStrides = a.Strides;
+        var outStrides = result.Strides;
+        for (var flat = 0; flat < result.Length; flat++)
+        {
+            // Decode the flat output index into a multi-index, then look up where that element lives in
+            // the input: output dimension d *is* input dimension swap(d), so it uses that dimension's stride.
+            var rest = flat;
+            var offset = 0;
+            for (var d = 0; d < a.Rank; d++)
+            {
+                var index = rest / outStrides[d];
+                rest -= index * outStrides[d];
+                offset += index * inStrides[d == axisA ? axisB : d == axisB ? axisA : d];
+            }
+
+            result.Data[flat] = a.Data[offset];
+        }
+
+        return Tensor.Track(result, [a], (self, x) => x.AddGrad(Transpose(self.Grad!, axisA, axisB)));
+    }
+
+    /// <summary>
+    /// Applies the <b>causal mask</b> to attention scores: every entry with a key position after the
+    /// query position (<c>j &gt; i</c> for an entry <c>[…, i, j]</c>) is replaced by −∞, so that the
+    /// softmax that follows turns it into exactly 0. Position i can only look at positions 0 … i.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Why −∞ rather than a large negative number: <c>exp(−∞) = 0</c> exactly, whatever the scale of
+    /// the scores, whereas <c>exp(−1e9)</c> would also be 0 in float32 but only because the number
+    /// is huge — a finite constant is a magic number that must be chosen relative to the scores.
+    /// </para>
+    /// <para>
+    /// The scores may have any number of leading batch dimensions (none, batch, batch × heads); the last
+    /// two must be square. Row i always keeps its own diagonal entry, so a row is never entirely −∞
+    /// and the softmax stays finite.
+    /// </para>
+    /// <para>
+    /// <b>Backward pass.</b> A masked score no longer influences the output at all, so its gradient is 0;
+    /// the kept (lower-triangle) entries pass their gradient through unchanged.
+    /// </para>
+    /// </remarks>
+    public static Tensor ApplyCausalMask(Tensor scores)
+    {
+        if (scores.Rank < 2 || scores.Rows != scores.Cols)
+        {
+            throw new ShapeException($"The causal mask needs square score matrices [..., n, n], got {Format.Shape(scores.Shape)}.");
+        }
+
+        return Tensor.Track(Triangle(scores, float.NegativeInfinity), [scores], static (self, x) => x.AddGrad(Triangle(self.Grad!, 0f)));
+    }
+
+    /// <summary>A copy of <paramref name="x"/>/> with every entry above the diagonal (key index &gt; query index) set to <paramref name="value"/>.</summary>
+    private static Tensor Triangle(Tensor x, float value)
+    {
+        var result = new Tensor(x.Shape.ToArray());
+        var n = x.Cols;
+        for (var start = 0; start < x.Length; start += n)
+        {
+            var query = (start / n) % n;   // row index within this matrix = the query position
+            Array.Copy(x.Data, start, result.Data, start, query + 1);
+            for (var key = query + 1; key < n; key++)
+            {
+                result.Data[start + key] = value;
+            }
+        }
+
+        return result;
+    }
+
+    /// <summary>
     /// Adds a vector to every row of a matrix (or every last-axis slice of a higher-rank tensor).
     /// This is how a bias is applied in a linear layer: <c>y = x·W + b</c>, where b is shared by
     /// every row. It is explicit rather than implicit broadcasting so that shape mistakes are caught.

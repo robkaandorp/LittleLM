@@ -481,7 +481,7 @@ public sealed partial class Tensor
 
     // ------------------------------------------------------------------ helpers
 
-    private static int[] StridesOf(int[] shape)
+    internal static int[] StridesOf(int[] shape)
     {
         var strides = new int[shape.Length];
         var stride = 1;

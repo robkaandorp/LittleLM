@@ -139,9 +139,10 @@ public sealed class PositionalEmbedding : IParameterized
 
     public int Dim => Table.Dim;
 
-    public PositionalEmbedding(int maxLength, int dim, Random random)
+    /// <param name="std">Initial noise width; see <see cref="Embedding(int, int, Random, float)"/>.</param>
+    public PositionalEmbedding(int maxLength, int dim, Random random, float std = 0.02f)
     {
-        Table = new Embedding(maxLength, dim, random);
+        Table = new Embedding(maxLength, dim, random, std);
     }
 
     /// <summary>

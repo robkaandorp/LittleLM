@@ -30,7 +30,16 @@ internal static class GradientCheck
     /// Checks the gradients of every element of every input to <paramref name="f"/>.
     /// The inputs are modified in place (perturbed and restored) and left with their analytic gradients.
     /// </summary>
-    public static void Check(Func<Tensor[], Tensor> f, params Tensor[] inputs)
+    public static void Check(Func<Tensor[], Tensor> f, params Tensor[] inputs) => Check(() => f(inputs), inputs);
+
+    /// <summary>
+    /// Checks the gradients of every parameter of <paramref name="layer"/> with respect to its output
+    /// on <paramref name="x"/>. This is how a layer's *wiring* is verified: a bias that was never added,
+    /// or a projection whose gradient never reached it, shows up here and not in a check on the input.
+    /// </summary>
+    public static void Check(ILayer layer, Tensor x) => Check(() => layer.Forward(x), layer.Parameters().ToArray());
+
+    private static void Check(Func<Tensor> f, Tensor[] inputs)
     {
         foreach (var input in inputs)
         {
@@ -39,7 +48,7 @@ internal static class GradientCheck
         }
 
         // Analytic gradients: run the function, contract the output with a fixed random vector, backpropagate.
-        var output = f(inputs);
+        var output = f();
         var weights = Tensor.Random(output.Shape.ToArray(), new Random(1234));
         var loss = (output * weights).Sum();
         loss.Backward();
@@ -52,9 +61,9 @@ internal static class GradientCheck
                 var original = input.Data[i];
 
                 input.Data[i] = original + H;
-                var plus = Loss(f, inputs, weights);
+                var plus = Loss(f, weights);
                 input.Data[i] = original - H;
-                var minus = Loss(f, inputs, weights);
+                var minus = Loss(f, weights);
                 input.Data[i] = original;
 
                 var numerical = (plus - minus) / (2f * H);
@@ -68,10 +77,10 @@ internal static class GradientCheck
         }
     }
 
-    private static float Loss(Func<Tensor[], Tensor> f, Tensor[] inputs, Tensor weights)
+    private static float Loss(Func<Tensor> f, Tensor weights)
     {
         using var _ = GradMode.NoGrad();
-        return ((f(inputs) * weights).Sum())[0];
+        return ((f() * weights).Sum())[0];
     }
 
     /// <summary>A fresh seeded random tensor of the given shape.</summary>

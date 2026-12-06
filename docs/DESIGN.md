@@ -3,7 +3,7 @@
 > A step-by-step reconstruction of a GPT-style language model in C# / .NET 11, for education.
 > This document is the source of truth for *why* and *how* we build what we build. It is updated at every milestone.
 
-**Status:** M4 complete. **Next:** M5 — attention. **Last updated:** milestone 4.
+**Status:** M5 complete. **Next:** M6 — Transformer block and model. **Last updated:** milestone 5.
 
 ---
 
@@ -190,7 +190,8 @@ get us there one piece at a time.
   softmax over the vocabulary                probability of every possible next token, per position
 ```
 
-Inside a single attention head (there are `n_heads` in parallel per block):
+Inside a single attention head (there are `n_heads` in parallel per block) — drawn with worked numbers in
+[`diagrams/attention.svg`](diagrams/attention.svg), and split into heads in [`diagrams/multi-head-attention.svg`](diagrams/multi-head-attention.svg):
 
 ```
  q = x·W_q      k = x·W_k      v = x·W_v           [batch, context, d_head]   (learned projections)
@@ -389,13 +390,47 @@ acceptance criteria are met and this document is updated.
     off once the model reads *specific* slots — which is what attention provides in M5. The acceptance test was
     rewritten to state precisely this (D-022), rather than a test that "passed" on rounding noise.
 
-### M5 — Attention
+### M5 — Attention ✅
 - **Concept:** queries, keys and values; relevance scores; softmax; the causal mask; multiple heads.
 - **Deliverables:** `Linear` projections for Q/K/V, `ScaledDotProductAttention` with masking, `MultiHeadAttention`
   with reshape/concat, a visualisation tool that prints an attention matrix for a short sequence.
 - **Acceptance:** a single head with known weights reproduces a hand-computed example; the causal mask means
   position `t` has zero attention weight on positions `> t`; gradient checks pass; a 1-layer, 1-head model
   trained on "copy the previous token" succeeds — attention must use the previous token to do it.
+- **Outcome (done):** 207 tests green (+28), build clean. Files: `Layers/Attention.cs`
+  (`ScaledDotProductAttention`, `MultiHeadAttention`, `AttentionOutput`), `TensorMath.Transpose(t, a, b)`
+  (swap any two axes) and `TensorMath.ApplyCausalMask` (−∞ above the diagonal). `PositionalEmbedding`
+  gained a `std` argument. Experiment: `experiments/attention.cs`. Tests: `AttentionTests`,
+  plus transpose/mask cases in `TensorMathTests`; `GradientCheck.Check(ILayer, x)` checks every parameter of a layer.
+  - **No hand-written backward pass anywhere.** Attention is matmul, transpose, scalar multiply, mask, softmax and
+    matmul — all engine primitives from M1–M2 — so its gradient *is* the chain rule. Numerical checks pass for
+    the attention function (causal and not), for the multi-head layer with respect to its input and to every one of
+    its 80 parameters (d_model 4, 2 heads), and for head width 1.
+  - **The mask is a bug the gradient check could not see.** The first `ApplyCausalMask` kept `start % n`
+    elements per row, which is 0 for every row — it hid everything but key 0. The backward pass was consistent with
+    that wrong forward, so every gradient check passed with errors of 1e-5. The "copy the previous token" model
+    refused to learn (every row at 100 % on key 0, loss stuck at the unigram value, the query projection's
+    gradient exactly 0) and a hand-computed example would have caught it immediately. Lesson added to §6.6:
+    a gradient check proves the *backward* matches the *forward*; only a hand computation proves the forward.
+  - **Hand computations were wrong twice more** (⅔·20 + ⅓·40 written as 100/3 instead of 80/3; a test that
+    forgot to zero a random output projection). The code was right both times.
+  - **"Copy the previous token" succeeds with plain SGD in 300 steps.** Alphabet of 6 random symbols, d_model 16,
+    context 8, one head: held-out loss < 0.01, accuracy 100 %, for 8 of 8 seeds. The learned attention matrix is a
+    stripe of 0.55–0.88 on key `t−1`. The same model *without* the attention layer stays at ln 6 ≈ 1.79 — the
+    per-position path cannot know a token it never saw (D-026). On Shakespeare characters (65 symbols, context 12)
+    the same architecture reaches 100 % held-out accuracy in 1500 steps; the experiment prints the stripe.
+  - **Why `1/√d_head`** is now a measured fact rather than a remark: for ±1 random vectors the scores' spread grows
+    from 1.4 (d = 16) to 6.1 (d = 256); the average largest weight per row rises from 0.49 to 0.83 unscaled and stays
+    at 0.24 with the scale (uniform would be 0.17).
+  - **Shapes.** Attention takes a batch dimension: `[B, T, d_model]` in, `[B, T, d_model]` out, weights
+    `[B, H, T, T]` (D-024). The heads are split with `Reshape` + `Transpose(·, 1, 2)` and merged by the inverse;
+    a 2-D `Transpose` remains the special case of the general one.
+  - **Pictures.** [`diagrams/attention.svg`](diagrams/attention.svg) walks through the hand-computed example
+    cell by cell; [`diagrams/multi-head-attention.svg`](diagrams/multi-head-attention.svg) shows the head
+    split and merge; [`diagrams/attention-learned.svg`](diagrams/attention-learned.svg) is the experiment's
+    output as a heat-map (written by the experiment, deterministic from its seeds). A layout checker that
+    estimated every text's box found several overlapping labels in the first drafts — the diagrams were
+    never "seen" by their author while being written, so they were checked by arithmetic instead.
 
 ### M6 — Transformer block and model
 - **Concept:** residual connections, layer normalisation, stacking, the output head.
@@ -445,7 +480,7 @@ global.json                       # pins the .NET 11 SDK and the Microsoft.Testi
 src/LittleLM.Core/                # the library: everything educational
   Tensors/      Tensor.cs, TensorOps.cs, Shape.cs
   Autograd/     Tensor.Autograd.cs, GradMode.cs, Functions.cs
-  Layers/       ILayer.cs, Init.cs, Linear.cs, Mlp.cs, Embedding.cs
+  Layers/       ILayer.cs, Init.cs, Linear.cs, Mlp.cs, Embedding.cs, Attention.cs
   Text/         Tokenizer.cs (as built; Sampler.cs arrives with M8)
   Model/        Gpt.cs, GptConfig.cs
   Training/     Loss.cs, Optimizer.cs (Sgd, AdamW), Trainer.cs, DataLoader.cs, Checkpoint.cs
@@ -457,6 +492,9 @@ experiments/                      # single-file apps: dotnet run experiments/xxx
 docs/DESIGN.md
 data/                             # corpora (Tiny Shakespeare)
 ```
+
+As built: the tensor files are flat in `LittleLM.Core/` (`Tensor.cs`, `TensorMath.cs`, `Format.cs`, `VectorMath.cs`)
+rather than in a `Tensors/` folder — four files did not need a folder of their own.
 
 ### 6.2 The `Tensor` type
 
@@ -531,13 +569,17 @@ The gradient rules we need are all implemented and verified by `GradientCheckTes
 negated), mul (swap), div (quotient rule), matmul (`dA = dC·Bᵀ`, `dB = Aᵀ·dC`, in every batch/shared
 combination), transpose (transpose), reshape (reshape), sum/mean (expand along the axis), bias add
 (sum over rows), relu (mask), tanh (`1 − y²`), exp (`y`), log (`1/x`), gelu (composed from the previous
-ones), softmax (`p·(g − Σg·p)`), cross-entropy (`(p − onehot)/N`), layer-norm (the two-term formula).
-Not yet needed: embedding (scatter-add into the table) — it arrives with M4.
+ones), softmax (`p·(g − Σg·p)`), cross-entropy (`(p − onehot)/N`), layer-norm (the two-term formula),
+the embedding gather (scatter-add into the table, M4), the axis-swapping transpose (swap again, M5) and the
+causal mask (zero gradient above the diagonal, M5). Attention (M5) added no new derivative rule: it is a
+composition of the ones above.
 
 ### 6.4 Numerics
 
 - **Precision:** `float` (32-bit) throughout. Half precision is a stretch goal (M10).
 - **Softmax stability:** always subtract the row maximum before exponentiating; otherwise `exp(1000)` is `∞`.
+- **Attention scores:** divided by `√d_head` so that the scores stay O(1) whatever the head width; masked positions are
+  set to `−∞`, never to a large finite negative constant, so that their weight is exactly 0 (D-025).
 - **Layer norm:** ε = 1e-5 inside the square root, as in the reference implementations.
 - **Initialisation:** weights ~ `Normal(0, 0.02)` for embeddings and linear layers (GPT-2 convention), scaled by
   `1/√(2·n_layers)` on residual projections; biases zero. Bad initialisation is the most common reason a tiny model
@@ -562,6 +604,12 @@ Not yet needed: embedding (scatter-add into the table) — it arrives with M4.
   `(L(θ+h) − L(θ−h)) / 2h` for *every* element of every input; with `h = 1e-2` require an absolute error below
 2e-3 on values of order 1 (D-017 explains why float32 does not allow the 1e-4 first written here).
 - **Hand-computed examples**: each layer is tested against numbers worked out on paper (and recorded in the test).
+  They are not redundant with the gradient checks: a numerical check only proves that the *backward pass matches the
+  forward pass*. A wrong forward pass with a consistent backward pass passes every gradient check (M5's first causal
+  mask hid everything but key 0 and did exactly that). The arithmetic itself goes wrong about as often as the code
+  does — three times so far — so the computation is written *in* the test where it can be audited.
+- **Parameter-level gradient checks**: `GradientCheck.Check(layer, x)` perturbs every parameter of a layer, not only its
+  input. A bias that was never added, or a projection the gradient never reaches, shows up here and nowhere else.
 - **Behavioural tests**: "XOR cannot be learned without a non-linearity", "attention with a causal mask cannot see
   the future", "no positional embedding ⇒ order invariance" — tests that encode the *concepts* of §2.
 - **End-to-end smoke tests**: overfit one batch; train for 20 steps and assert the loss went down.
@@ -613,6 +661,12 @@ Short, dated decisions with their rationale. Changed decisions are recorded, not
 | D-020 | Layers are objects: `ILayer.Forward(x)` + `Parameters()`; loss functions return a shape-[1] tensor; `Train.Step` is the single forward→loss→backward→update loop | One convention for every layer to come; the optimiser only needs a list of tensors; the loss being a tensor keeps `Backward()` uniform | A `Module` base class with reflection-based parameter discovery — more magic than an educational project wants |
 | D-021 | `IParameterized` (has parameters) is distinct from `ILayer` (takes a `Tensor`); embeddings are `IParameterized` with an integer-index `Forward` | Token IDs are integers; pretending they are floats would be a lie at the type level. `ParameterCount`, optimisers and `ZeroGrad` work on either | Encode IDs as a float tensor and keep one interface |
 | D-022 | Positions are explained by permutation equivariance, not by "the model sees order" | Without positions outputs are identical across slots (exact); with positions a token's vector depends on its slot. A symmetric readout (mean) is order-blind either way — only reading specific slots (attention) uses positions. First-draft test "saw order" only through float rounding | Keep the simpler but false claim |
+| D-023 | A general transpose `Transpose(t, axisA, axisB)` that swaps any two axes and copies | Attention must turn `[B, H, T, d]` keys into `[B, H, d, T]` and fold heads back; with strides this is a 20-line loop and its derivative is "swap again". A dense copy, not a view: every later loop stays a plain row-major one | Loop over batches calling the 2-D transpose; a hidden `transposeB` flag inside `MatMul` (fast, but it hides the shape change that is the point of the lesson) |
+| D-024 | Attention requires a batch dimension: `[B, T, d_model]` in, `[B, T, d_model]` out, weights `[B, H, T, T]` | Every tensor in the GPT we are building is `[batch, …]`; one mandatory axis is one less code path to explain and test. `Linear` keeps accepting `[n, d]` for single examples | Treat `[T, d]` as a batch of 1 implicitly — implicit shape magic is what D-003 rules out |
+| D-025 | The causal mask is an explicit operation, `ApplyCausalMask`, that *replaces* future scores with −∞ | `exp(−∞) = 0` exactly, whatever the scale of the scores; the operation's derivative is 0 for masked entries. Written as the design's "scores + causal mask", but replacing rather than adding, so no `−∞ + x` arithmetic and no `[B, H, T, T]` mask tensor to broadcast | A large finite constant (`−1e9`, as in some implementations — a magic number relative to the score scale); a general masked softmax with a boolean mask (needs broadcasting, D-003) |
+| D-026 | The "copy the previous token" test uses random sequences over a 6-symbol alphabet and embeddings initialised at std 0.5 | The test is about the mechanism, not the corpus: iid tokens remove the shortcut by which a per-position path could guess the previous token from the current one, and a 1-layer plain-SGD model has no LayerNorm for which GPT-2's 0.02 is tuned (revisited in M6–M7). Eight seeds, 300 steps: loss < 0.01, accuracy 100 % | Train it on Shakespeare (the experiment does: 100 % in 1500 steps, but 20× slower in a test); std 0.02 "because GPT-2 does" without being able to say why |
+| D-027 | Attention layers are stateless: `ForwardWithWeights` returns an `AttentionOutput` record (output + weights) instead of remembering "last weights" | The weights are the softmax output that the forward pass computed anyway — returning them is free; a field on the layer would keep the last graph alive and make the layer depend on its history | A `LastAttentionWeights` property |
+| D-028 | `GradientCheck.Check(ILayer, x)` checks every *parameter* of a layer, in addition to its inputs | Verifies the wiring (every bias added, every projection reached) rather than only the derivative rules | Checking inputs only, as in M2–M4 |
 
 ---
 
@@ -628,8 +682,13 @@ Short, dated decisions with their rationale. Changed decisions are recorded, not
 | **Causal mask** | Attention mask that forbids looking at future positions. |
 | **Context length** | Maximum number of tokens the model can attend over. |
 | **Cross-entropy** | Loss = mean negative log-probability assigned to the correct next token. |
+| **d_head** | Width of one attention head: `d_model / n_heads`. Scores are divided by `√d_head`. |
 | **d_model** | Width of the residual stream; the embedding dimension. |
 | **Embedding** | A learned vector representing a token (or a position). |
+| **Head** | One attention computation with its own projections; a layer runs several in parallel over slices of the width (multi-head attention). |
+| **Key** | A position's "advertisement": the vector a query is compared with to score how relevant that position is. |
+| **Query** | A position's "question": the vector compared with every key to decide where to look. |
+| **Value** | What a position passes on if it is attended to; the output is the attention-weighted average of values. |
 | **Gradient** | The derivative of the loss with respect to a parameter; the direction to move against. |
 | **Layer norm** | Per-position normalisation that keeps activations in a healthy range. |
 | **Logit** | Unnormalised score for a vocabulary entry, before softmax. |
@@ -637,6 +696,8 @@ Short, dated decisions with their rationale. Changed decisions are recorded, not
 | **Parameter** | A learned weight or bias. "800k parameters" counts these, not attention weights. |
 | **Residual connection** | `x + SubLayer(x)`: a shortcut around a sub-layer that makes deep stacks trainable. |
 | **Softmax** | Turns logits into a probability distribution that sums to 1. |
+| **Scaled dot-product attention** | `softmax(q·kᵀ/√d)·v`: the attention formula. |
+| **Self-attention** | Attention whose queries, keys and values all come from the same sequence. |
 | **Temperature** | Divisor applied to logits before softmax; higher = more random sampling. |
 | **Token** | The atomic unit of text the model sees (here: a character). |
 | **Top-k / nucleus** | Sampling filters that keep only the k most probable / the smallest set summing to p tokens. |
@@ -652,7 +713,7 @@ build up to and including M4 are 1943–2011 technology; the parts that make thi
 1990s neural network arrive with M5–M7, in 2014–2019. The 1990s idea was not wrong — six missing
 ingredients (a non-saturating activation, sane initialisation, normalisation, residual connections,
 a better optimiser, and later attention) plus data and compute are what turned the same 1986 algorithm
-into ChatGPT.
+into ChatGPT. M5 is the first of them to land in the repository.
 
 ### 9.1 What is in the repository so far
 
@@ -669,15 +730,17 @@ into ChatGPT.
 | Log-sum-exp stable softmax | M1–M2 | Known, not universal practice | ⚠️ |
 | Weight initialisation (Xavier / Kaiming) | M3 | Glorot & Bengio 2010; He et al. 2015 | ❌ "small random numbers" |
 | Character-level language modelling | M4 | NETtalk 1987; Sutskever et al. 2011 | ✅ |
+| **Attention**: every token looks at every other token (queries, keys, values, the causal mask) | M5 | Bahdanau et al. 2014 (inside RNN translators); scaled dot-product by Luong et al. 2015 | ❌ did not exist |
+| **Multi-head self-attention**, the block's routing layer | M5 | Vaswani et al. 2017 | ❌ |
 
 ### 9.2 What is still to come — and when it was invented
 
 | Concept | Milestone | Origin |
 |---------|-----------|--------|
 | Residual (skip) connections `x + f(x)` | M6 | Highway networks 2015; ResNet 2015 |
-| Attention: every token looks at every other token | M5 | Bahdanau et al. 2014 (inside RNN translators) |
-| **Self-attention-only architecture, the Transformer**; multi-head; positional encodings | M5–M6 | Vaswani et al. **2017** |
-| Pre-norm blocks; weight tying | M6–M7 | 2017–2020 |
+| Residual (skip) connections `x + f(x)` | M6 | Highway networks 2015; ResNet 2015 |
+| **Self-attention-only architecture, the Transformer**; positional encodings; pre-norm blocks | M6 | Vaswani et al. **2017**; pre-norm 2019 |
+| Weight tying (if adopted) | M6–M7 | Press & Wolf 2017; GPT-2 2019 |
 | AdamW optimiser; warmup + decay schedules | M7 | Kingma & Ba 2014; Loshchilov & Hutter 2017 |
 | Dropout | M7 | Srivastava et al. 2014 |
 | Subword tokenisation (BPE) — a stretch goal; we stay character-level | M10 | Sennrich et al. 2016 |
@@ -707,7 +770,9 @@ is what lets M5 add attention without re-deriving the whole network by hand.
 - Karpathy, A. [*Neural Networks: Zero to Hero*](https://karpathy.ai/zero-to-hero.html) — especially
   [*Let's build GPT*](https://www.youtube.com/watch?v=kCc8FmEb1nY) (video), [micrograd](https://github.com/karpathy/micrograd)
   (autograd in ~100 lines — the model for our M2) and [nanoGPT](https://github.com/karpathy/nanoGPT) (a full GPT in ~300 lines; our M5–M7 reference).
-- Alammar, J. (2018). [*The Illustrated Transformer*](https://jalammar.github.io/illustrated-transformer/). — The best visual explanation.
+- Alammar, J. (2018). [*The Illustrated Transformer*](https://jalammar.github.io/illustrated-transformer/). — The best visual explanation; our `docs/diagrams/` follow its spirit with our own numbers.
+- Sanderson, G. (2024). [*Attention in transformers, visually explained*](https://www.3blue1brown.com/lessons/attention/). — 3Blue1Brown, Deep Learning chapter 6: the same q/k/v notation as ours, animated.
+- Bycroft, B. [*LLM Visualization*](https://bbycroft.net/llm). — Interactive 3-D walk-through of a GPT; scroll to the attention block.
 - Rush, A. (2018). [*The Annotated Transformer*](https://nlp.seas.harvard.edu/2018/04/03/attention.html). — Line-by-line with commentary.
 - 3Blue1Brown (2024). [*But what is a GPT?*](https://www.youtube.com/watch?v=wjZofJX0v4M) and the follow-ups on attention and training. — Intuition for tokens, embeddings and attention.
 
