@@ -3,7 +3,7 @@
 > A step-by-step reconstruction of a GPT-style language model in C# / .NET 11, for education.
 > This document is the source of truth for *why* and *how* we build what we build. It is updated at every milestone.
 
-**Status:** M3 complete. **Next:** M4 — tokens and embeddings. **Last updated:** milestone 3.
+**Status:** M4 complete. **Next:** M5 — attention. **Last updated:** milestone 4.
 
 ---
 
@@ -363,13 +363,31 @@ acceptance criteria are met and this document is updated.
     attention, block) follows; `ParameterCount()` is the number the design's §3.3 arithmetic will be checked against (M6).
   - Initialisation is selectable per layer: Kaiming for ReLU hidden layers, Xavier for tanh and outputs (D-020).
 
-### M4 — Tokens and embeddings
+### M4 — Tokens and embeddings ✅
 - **Concept:** text becomes integer IDs; IDs become vectors via a learned table; positions become vectors too.
 - **Deliverables:** character-level `Tokenizer` (build vocabulary from corpus, encode/decode), `Embedding` layer
   (implemented as index lookup **and** as one-hot × matrix, with a test showing they are identical), `PositionalEmbedding`.
 - **Acceptance:** encode(decode(text)) round-trips any text; the embedding lookup equals the one-hot matmul; the
   parameter count equals `vocab·d_model`; a test demonstrates that without positional embeddings the model's
   output is invariant to shuffling the input order.
+- **Outcome (done):** 179 tests green (+31), build clean. Files: `Text/Tokenizer.cs`, `Layers/Embedding.cs`
+  (`Embedding`, `PositionalEmbedding`, the gather op with its scatter-add backward), `TensorMath.OneHot`.
+  Experiment: `experiments/embeddings.cs` on Tiny Shakespeare (65 symbols, 1.1 M chars; the corpus is downloaded,
+  not committed — see README). Tests: `TokenizerTests`, `EmbeddingTests`.
+  - **Tokenizer:** vocabulary = distinct characters in code-point order (65 for Shakespeare: space 15 %, `e` 8.5 %,
+    `t` 6 %). Encode/decode round-trips; an unknown character is an exception, never a silent substitute.
+  - **Lookup = one-hot · table**, verified to the last bit on a small table and within float rounding on a 65×128 one.
+    A gather's backward pass is a scatter-add: a token used n times collects n contributions (tested with ids `[2, 0, 2]`).
+  - **Interfaces.** Token IDs are integers, not floats, so embeddings cannot go through `ILayer.Forward(Tensor)`.
+    `IParameterized` (`Parameters()`) was split out of `ILayer`, and `ParameterCount`/`ZeroGrad`/`HasNonFiniteParameters`
+    now accept either (D-021). `Gpt` in M6 will be an `IParameterized` composed of both kinds.
+  - **Positions — what the test actually shows (sharper than planned).** Without positions a model is
+    *permutation-equivariant*: the output for a token is the same in every slot, so shuffling the input shuffles the
+    outputs (exact, up to float rounding). With positions the same token produces a different vector in each slot.
+    An honest limitation surfaced by the experiment: a *symmetric* readout such as mean pooling stays order-blind
+    even with positions (the position vectors add up to the same constant whatever the order). Positions only pay
+    off once the model reads *specific* slots — which is what attention provides in M5. The acceptance test was
+    rewritten to state precisely this (D-022), rather than a test that "passed" on rounding noise.
 
 ### M5 — Attention
 - **Concept:** queries, keys and values; relevance scores; softmax; the causal mask; multiple heads.
@@ -427,7 +445,8 @@ global.json                       # pins the .NET 11 SDK and the Microsoft.Testi
 src/LittleLM.Core/                # the library: everything educational
   Tensors/      Tensor.cs, TensorOps.cs, Shape.cs
   Autograd/     Tensor.Autograd.cs, GradMode.cs, Functions.cs
-  Layers/       ILayer.cs, Init.cs, Linear.cs, Mlp.cs
+  Layers/       ILayer.cs, Init.cs, Linear.cs, Mlp.cs, Embedding.cs
+  Text/         Tokenizer.cs (as built; Sampler.cs arrives with M8)
   Model/        Gpt.cs, GptConfig.cs
   Training/     Loss.cs, Optimizer.cs (Sgd, AdamW), Trainer.cs, DataLoader.cs, Checkpoint.cs
   Training/     (as built so far: Losses.cs, Optimizer.cs, Train.cs)
@@ -592,6 +611,8 @@ Short, dated decisions with their rationale. Changed decisions are recorded, not
 | D-018 | GELU in its tanh form, composed from tracked primitives | .NET has no `erf`; the GPT-2 paper itself uses the tanh form; composing it means its derivative comes from the chain rule with no hand-derived formula | An `erf` approximation and a hand-written derivative |
 | D-019 | `Reshape` is a gradient-tracked view | Otherwise a reshape in the middle of a graph silently cuts the gradient (attention needs reshapes in M5) | Untracked view, as first written in M1 |
 | D-020 | Layers are objects: `ILayer.Forward(x)` + `Parameters()`; loss functions return a shape-[1] tensor; `Train.Step` is the single forward→loss→backward→update loop | One convention for every layer to come; the optimiser only needs a list of tensors; the loss being a tensor keeps `Backward()` uniform | A `Module` base class with reflection-based parameter discovery — more magic than an educational project wants |
+| D-021 | `IParameterized` (has parameters) is distinct from `ILayer` (takes a `Tensor`); embeddings are `IParameterized` with an integer-index `Forward` | Token IDs are integers; pretending they are floats would be a lie at the type level. `ParameterCount`, optimisers and `ZeroGrad` work on either | Encode IDs as a float tensor and keep one interface |
+| D-022 | Positions are explained by permutation equivariance, not by "the model sees order" | Without positions outputs are identical across slots (exact); with positions a token's vector depends on its slot. A symmetric readout (mean) is order-blind either way — only reading specific slots (attention) uses positions. First-draft test "saw order" only through float rounding | Keep the simpler but false claim |
 
 ---
 

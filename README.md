@@ -41,7 +41,7 @@ deliverables and acceptance criteria for each are in the [design document](docs/
 | M1 | ✅ Tensors & math | Shapes, strides, elementwise ops, matrix multiplication, softmax |
 | M2 | ✅ Autograd engine | Computation graphs, reverse-mode differentiation, chain rule |
 | M3 | ✅ Neuron → dense layer → MLP | Weights, biases, activations, why non-linearity matters, SGD |
-| M4 | Tokens & embeddings | Tokenization, learned lookup tables, positional information |
+| M4 | ✅ Tokens & embeddings | Tokenization, learned lookup tables, positional information |
 | M5 | Attention | Queries, keys, values, causal masking, multi-head attention |
 | M6 | Transformer block | Residual connections, layer norm, stacking blocks, output head |
 | M7 | Training a GPT | Next-token prediction, cross-entropy, AdamW, learning-rate schedules |
@@ -49,7 +49,7 @@ deliverables and acceptance criteria for each are in the [design document](docs/
 | M9 | Performance | SIMD with `Vector<T>`, allocations, parallelism, profiling |
 | M10 | Stretch goals | Checkpoint import, evaluation, KV cache, mixed precision |
 
-**Current status: M3 done — neurons, dense layers, a trainable MLP and SGD.** Next up: M4, tokens and embeddings.
+**Current status: M4 done — tokens and embeddings.** Next up: M5, attention.
 
 ## Project layout
 
@@ -84,6 +84,14 @@ Single-file experiments can be run directly without a project, which is handy wh
 
 ```bash
 dotnet run experiments/hello-tensor.cs
+```
+
+### Training data
+
+Experiments from milestone M4 onwards use *Tiny Shakespeare* (1 MB). It is downloaded, not committed:
+
+```bash
+curl -o data/tiny-shakespeare.txt https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt
 ```
 
 ## Design principles

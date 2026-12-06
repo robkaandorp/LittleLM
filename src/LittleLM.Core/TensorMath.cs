@@ -436,6 +436,28 @@ public static class TensorMath
         });
     }
 
+    /// <summary>
+    /// One-hot encoding: a <c>[n, classes]</c> matrix with a 1 in column <c>ids[i]</c> of row i and
+    /// zeros elsewhere. This is the "input" for which an embedding lookup is a linear layer.
+    /// Not differentiable (ids are integers); used for explanation and for targets.
+    /// </summary>
+    public static Tensor OneHot(ReadOnlySpan<int> ids, int classes)
+    {
+        var result = new Tensor(ids.Length, classes);
+        for (var i = 0; i < ids.Length; i++)
+        {
+            var id = ids[i];
+            if ((uint)id >= (uint)classes)
+            {
+                throw new ShapeException($"OneHot: index {id} is outside {classes} classes.");
+            }
+
+            result.Data[i * classes + id] = 1f;
+        }
+
+        return result;
+    }
+
     private static int[] Leading(Tensor t)
     {
         var leading = new int[t.Rank - 2];
