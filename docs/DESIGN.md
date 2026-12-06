@@ -3,7 +3,7 @@
 > A step-by-step reconstruction of a GPT-style language model in C# / .NET 11, for education.
 > This document is the source of truth for *why* and *how* we build what we build. It is updated at every milestone.
 
-**Status:** M2 complete. **Next:** M3 — neuron, dense layer, MLP and SGD. **Last updated:** milestone 2.
+**Status:** M3 complete. **Next:** M4 — tokens and embeddings. **Last updated:** milestone 3.
 
 ---
 
@@ -17,7 +17,8 @@
 6. [Implementation design in C#](#6-implementation-design-in-c)
 7. [Decisions log](#7-decisions-log)
 8. [Glossary](#8-glossary)
-9. [References](#9-references)
+9. [Where each piece comes from](#9-where-each-piece-comes-from)
+10. [References](#10-references)
 
 ---
 
@@ -342,11 +343,25 @@ acceptance criteria are met and this document is updated.
   - The float32 gradient-check tolerance is 2e-3 absolute with h = 1e-2, not 1e-4 (D-017). GELU uses the
     GPT-2 tanh form because .NET has no `erf` (D-018).
 
-### M3 — Neuron → dense layer → MLP
+### M3 — Neuron → dense layer → MLP ✅
 - **Concept:** a layer is a matrix multiplication with a bias; an MLP is layers interleaved with non-linearities; training is gradient descent on a loss.
 - **Deliverables:** `Linear` (with Xavier/Kaiming-style initialisation), `ReLU`, `GELU`, `Mlp`, `Sgd` optimiser, `MeanSquaredError` and `CrossEntropy` losses.
 - **Acceptance:** a 2-layer MLP learns XOR to < 1% error in < 5k steps; the same MLP fits a tiny regression;
   a plot/log of the loss shows a smooth decrease; removing the hidden non-linearity makes XOR **unlearnable** (we test this explicitly — it demonstrates §2.2).
+- **Outcome (done):** 148 tests green (+26), build clean. Files: `Layers/Init.cs` (Gaussian via Box–Muller, Xavier,
+  Kaiming), `Layers/ILayer.cs` (`ILayer`, `ParameterCount`, `ZeroGrad`, `ForwardNoGrad`, `HasNonFiniteParameters`),
+  `Layers/Linear.cs`, `Layers/Mlp.cs`, `Training/Losses.cs` (MSE, MAE), `Training/Optimizer.cs` (`Optimizer` base,
+  `Sgd`), `Training/Train.cs` (`Step`, `Fit`). Experiment: `experiments/xor-mlp.cs`.
+  - **XOR:** `Mlp(2, 8, 1)` with ReLU and SGD (lr 0.1) reaches MSE ≈ 1e-7 by step 250 — far inside the
+    < 1 % within < 5 k steps criterion. The sine regression (`Mlp(1, 16, 1)`, tanh, lr 0.05) reaches MSE < 0.01
+    within 2000 steps, two orders of magnitude below its start.
+  - **Without the non-linearity** the same network converges to MSE = 0.25 *exactly*: it predicts ½ for all
+    four inputs, which is the optimum of the best linear fit. A companion test verifies the algebra behind it:
+    `(x·W₁)·W₂ = x·(W₁·W₂)`. The hidden activations of the trained ReLU model show four distinct patterns — the
+    "folding" of the input space that a line cannot do.
+  - **Layers as objects.** `ILayer.Forward` + `Parameters()` is the convention every later layer (embedding,
+    attention, block) follows; `ParameterCount()` is the number the design's §3.3 arithmetic will be checked against (M6).
+  - Initialisation is selectable per layer: Kaiming for ReLU hidden layers, Xavier for tanh and outputs (D-020).
 
 ### M4 — Tokens and embeddings
 - **Concept:** text becomes integer IDs; IDs become vectors via a learned table; positions become vectors too.
@@ -412,9 +427,10 @@ global.json                       # pins the .NET 11 SDK and the Microsoft.Testi
 src/LittleLM.Core/                # the library: everything educational
   Tensors/      Tensor.cs, TensorOps.cs, Shape.cs
   Autograd/     Tensor.Autograd.cs, GradMode.cs, Functions.cs
-  Layers/       Linear.cs, Embedding.cs, LayerNorm.cs, Attention.cs, TransformerBlock.cs, Mlp.cs
+  Layers/       ILayer.cs, Init.cs, Linear.cs, Mlp.cs
   Model/        Gpt.cs, GptConfig.cs
   Training/     Loss.cs, Optimizer.cs (Sgd, AdamW), Trainer.cs, DataLoader.cs, Checkpoint.cs
+  Training/     (as built so far: Losses.cs, Optimizer.cs, Train.cs)
   Text/         Tokenizer.cs, Sampler.cs
 src/LittleLM.Cli/                 # train / sample / inspect commands
 tests/LittleLM.Tests/             # xUnit v3; one test class per component, plus GradCheckTests
@@ -575,6 +591,7 @@ Short, dated decisions with their rationale. Changed decisions are recorded, not
 | D-017 | Gradient checks: `h = 1e-2`, absolute tolerance 2e-3, in float32 | Rounding error ≈ ε/h ≈ 1e-5 and truncation ≈ h² ≈ 1e-5 bound what float32 central differences can show; a wrong derivative is off by ~100%, so this still catches every real bug | The 1e-4 relative tolerance first written down — not achievable in float32 |
 | D-018 | GELU in its tanh form, composed from tracked primitives | .NET has no `erf`; the GPT-2 paper itself uses the tanh form; composing it means its derivative comes from the chain rule with no hand-derived formula | An `erf` approximation and a hand-written derivative |
 | D-019 | `Reshape` is a gradient-tracked view | Otherwise a reshape in the middle of a graph silently cuts the gradient (attention needs reshapes in M5) | Untracked view, as first written in M1 |
+| D-020 | Layers are objects: `ILayer.Forward(x)` + `Parameters()`; loss functions return a shape-[1] tensor; `Train.Step` is the single forward→loss→backward→update loop | One convention for every layer to come; the optimiser only needs a list of tensors; the loss being a tensor keeps `Backward()` uniform | A `Module` base class with reflection-based parameter discovery — more magic than an educational project wants |
 
 ---
 
@@ -607,7 +624,56 @@ Short, dated decisions with their rationale. Changed decisions are recorded, not
 
 ---
 
-## 9. References
+## 9. Where each piece comes from
+
+A date stamp for every component, milestone by milestone. It makes one point vividly: the parts we
+build up to and including M4 are 1943–2011 technology; the parts that make this an *LLM* rather than a
+1990s neural network arrive with M5–M7, in 2014–2019. The 1990s idea was not wrong — six missing
+ingredients (a non-saturating activation, sane initialisation, normalisation, residual connections,
+a better optimiser, and later attention) plus data and compute are what turned the same 1986 algorithm
+into ChatGPT.
+
+### 9.1 What is in the repository so far
+
+| Piece | Milestone | Origin | In a 1990s home experiment? |
+|-------|-----------|--------|-----------------------------|
+| Neuron: weighted sum + bias + non-linearity | M3 | McCulloch & Pitts 1943; Rosenblatt 1958 | ✅ identical |
+| Matrix multiplication as the layer | M1 | Rumelhart, Hinton & Williams 1986; BLAS 1979 | ✅ (in MATLAB) |
+| Backpropagation: chain rule applied backwards | M2 | Linnainmaa's reverse mode 1970; Werbos 1974; popularised 1986 | ✅ the core |
+| Softmax + cross-entropy | M1–M2 | Bridle 1989–1990 | ✅ (often MSE instead) |
+| Stochastic gradient descent | M3 | Robbins & Monro 1951; standard by 1986 | ✅ |
+| A general autograd engine (one derivative per operation) | M2 | Reverse mode 1970; Theano 2010; PyTorch 2016 | ⚠️ the math yes, the engine no — derivatives were hand-derived per network |
+| ReLU, GELU activations | M2–M3 | ReLU popularised 2010; GELU 2016 | ❌ sigmoid or tanh |
+| Layer normalisation | M2 | BatchNorm 2015; LayerNorm 2016 | ❌ did not exist |
+| Log-sum-exp stable softmax | M1–M2 | Known, not universal practice | ⚠️ |
+| Weight initialisation (Xavier / Kaiming) | M3 | Glorot & Bengio 2010; He et al. 2015 | ❌ "small random numbers" |
+| Character-level language modelling | M4 | NETtalk 1987; Sutskever et al. 2011 | ✅ |
+
+### 9.2 What is still to come — and when it was invented
+
+| Concept | Milestone | Origin |
+|---------|-----------|--------|
+| Residual (skip) connections `x + f(x)` | M6 | Highway networks 2015; ResNet 2015 |
+| Attention: every token looks at every other token | M5 | Bahdanau et al. 2014 (inside RNN translators) |
+| **Self-attention-only architecture, the Transformer**; multi-head; positional encodings | M5–M6 | Vaswani et al. **2017** |
+| Pre-norm blocks; weight tying | M6–M7 | 2017–2020 |
+| AdamW optimiser; warmup + decay schedules | M7 | Kingma & Ba 2014; Loshchilov & Hutter 2017 |
+| Dropout | M7 | Srivastava et al. 2014 |
+| Subword tokenisation (BPE) — a stretch goal; we stay character-level | M10 | Sennrich et al. 2016 |
+| Decoder-only GPT: pretrain on next-token prediction, then sample | M7–M8 | Radford et al. 2018–2019 |
+| KV cache for generation | M10 | ~2018 |
+| Not planned: RMSNorm, RoPE, SwiGLU, bf16 training, scaling laws, RLHF | — | 2019–2022 |
+
+### 9.3 "With less math" — a note for anyone who built one of these in the 1990s
+
+The mathematics is unchanged. With a sigmoid, the derivative `σ·(1−σ)` is written once and never seen
+again, so the chain rule disappears into a one-liner. Our engine writes one derivative next to every
+operation and checks each numerically. That is the same chain rule, made explicit and reusable — which
+is what lets M5 add attention without re-deriving the whole network by hand.
+
+---
+
+## 10. References
 
 **Primary papers**
 
