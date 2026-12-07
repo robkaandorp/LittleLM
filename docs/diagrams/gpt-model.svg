@@ -1,0 +1,118 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  LittleLM — Explainer diagram: the whole GPT model (milestone M6), design §3.1 as a picture.
+  Numbers are the reference configuration of GptConfig.Reference(): 826,433 parameters. Open in a browser.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 640" width="1200" height="640" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#37474f"/>
+    </marker>
+    <style>
+      .title { font-size: 22px; font-weight: 600; fill: #102027; }
+      .small { font-size: 11px; fill: #546e7a; text-anchor: middle; }
+      .note  { font-size: 12px; fill: #546e7a; font-style: italic; }
+      .sym   { font-size: 14px; font-weight: 600; fill: #263238; text-anchor: middle; font-family: Consolas, Menlo, monospace; }
+      .start { text-anchor: start; }
+      .end   { text-anchor: end; }
+      .arrow { stroke: #37474f; stroke-width: 1.6; fill: none; marker-end: url(#arrow); }
+      .cell  { stroke: #90a4ae; stroke-width: 1; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="640" fill="#ffffff"/>
+
+  <!-- header -->
+  <text x="40" y="40" class="title">The whole model — tokens in, a score for every possible next token out</text>
+  <text x="40" y="64" class="note">Left to right: what the numbers look like at each stage for a batch of 1 and a context of 6 tokens. Reference configuration: d_model 128, 4 blocks, 65 symbols. Colours follow the token: the vector at each position keeps its identity as a row, all the way to the logits.</text>
+
+  <!-- ================= tokens ================= -->
+  <text x="60" y="104" class="small start">tokens (text → ids)</text>
+  <rect x="60" y="112" width="36" height="36" fill="#fff3e0" class="cell"/>
+  <rect x="96" y="112" width="36" height="36" fill="#fff3e0" class="cell"/>
+  <rect x="132" y="112" width="36" height="36" fill="#fff3e0" class="cell"/>
+  <rect x="168" y="112" width="36" height="36" fill="#fff3e0" class="cell"/>
+  <rect x="204" y="112" width="36" height="36" fill="#fff3e0" class="cell"/>
+  <rect x="240" y="112" width="36" height="36" fill="#fff3e0" class="cell"/>
+  <text x="78" y="134" class="sym" font-size="12">O</text>
+  <text x="114" y="134" class="sym" font-size="12">␣</text>
+  <text x="150" y="134" class="sym" font-size="12">R</text>
+  <text x="186" y="134" class="sym" font-size="12">o</text>
+  <text x="222" y="134" class="sym" font-size="12">m</text>
+  <text x="258" y="134" class="sym" font-size="12">e</text>
+  <text x="168" y="166" class="small">ids  [batch, context]</text>
+  <text x="168" y="180" class="small">the model only ever sees numbers</text>
+
+  <!-- ================= embeddings ================= -->
+  <path d="M276,130 L316,130" class="arrow"/>
+  <text x="322" y="98" class="small start">token embedding + position embedding (two lookups, added)</text>
+  <g>
+    <!-- six rows of six cells (standing in for 128 numbers per row) -->
+    <rect x="322" y="112" width="30" height="14" fill="#e3f2fd" class="cell"/><rect x="352" y="112" width="30" height="14" fill="#e3f2fd" class="cell"/><rect x="382" y="112" width="30" height="14" fill="#e3f2fd" class="cell"/><rect x="412" y="112" width="30" height="14" fill="#e3f2fd" class="cell"/>
+    <rect x="322" y="126" width="30" height="14" fill="#e8f5e9" class="cell"/><rect x="352" y="126" width="30" height="14" fill="#e8f5e9" class="cell"/><rect x="382" y="126" width="30" height="14" fill="#e8f5e9" class="cell"/><rect x="412" y="126" width="30" height="14" fill="#e8f5e9" class="cell"/>
+    <rect x="322" y="140" width="30" height="14" fill="#fff8e1" class="cell"/><rect x="352" y="140" width="30" height="14" fill="#fff8e1" class="cell"/><rect x="382" y="140" width="30" height="14" fill="#fff8e1" class="cell"/><rect x="412" y="140" width="30" height="14" fill="#fff8e1" class="cell"/>
+    <rect x="322" y="154" width="30" height="14" fill="#fce4ec" class="cell"/><rect x="352" y="154" width="30" height="14" fill="#fce4ec" class="cell"/><rect x="382" y="154" width="30" height="14" fill="#fce4ec" class="cell"/><rect x="412" y="154" width="30" height="14" fill="#fce4ec" class="cell"/>
+    <rect x="322" y="168" width="30" height="14" fill="#ede7f6" class="cell"/><rect x="352" y="168" width="30" height="14" fill="#ede7f6" class="cell"/><rect x="382" y="168" width="30" height="14" fill="#ede7f6" class="cell"/><rect x="412" y="168" width="30" height="14" fill="#ede7f6" class="cell"/>
+    <rect x="322" y="182" width="30" height="14" fill="#e0f2f1" class="cell"/><rect x="352" y="182" width="30" height="14" fill="#e0f2f1" class="cell"/><rect x="382" y="182" width="30" height="14" fill="#e0f2f1" class="cell"/><rect x="412" y="182" width="30" height="14" fill="#e0f2f1" class="cell"/>
+  </g>
+  <text x="382" y="212" class="small">x  [batch, context, d_model]</text>
+  <text x="382" y="226" class="small">one row per position, 128 learned numbers each</text>
+
+  <!-- ================= blocks ================= -->
+  <path d="M442,147 L476,147" class="arrow"/>
+  <rect x="480" y="100" width="150" height="94" rx="6" fill="#fafafa" stroke="#fb8c00" stroke-width="2"/>
+  <text x="555" y="122" class="sym">block 1</text>
+  <text x="555" y="139" class="small">x + Attention(LN(x))</text>
+  <text x="555" y="152" class="small">x + MLP(LN(x))</text>
+  <text x="555" y="175" class="small">198,272 parameters</text>
+  <text x="555" y="88" class="small">repeated 4 times</text>
+  <text x="480" y="240" class="small start">the same 128 numbers per row leave each block;</text>
+  <text x="480" y="254" class="small start">a block only adds to them</text>
+
+  <!-- the stack: three more faint blocks behind -->
+  <rect x="640" y="100" width="150" height="94" rx="6" fill="#fafafa" stroke="#fb8c00" stroke-opacity="0.5"/>
+  <text x="715" y="122" class="sym">block 2</text>
+  <text x="715" y="139" class="small">same design,</text>
+  <text x="715" y="152" class="small">different learned numbers</text>
+  <text x="715" y="175" class="small">198,272 parameters</text>
+  <rect x="800" y="100" width="150" height="94" rx="6" fill="#fafafa" stroke="#fb8c00" stroke-opacity="0.5"/>
+  <text x="875" y="122" class="sym">block 3</text>
+  <text x="875" y="139" class="small">and block 4: same again</text>
+    <text x="875" y="152" class="small">see transformer-block.svg</text>
+  <text x="875" y="175" class="small">198,272 parameters</text>
+  <path d="M630,147 L636,147" class="arrow"/>
+  <path d="M790,147 L796,147" class="arrow"/>
+
+  <!-- ================= head ================= -->
+  <path d="M950,147 L984,147" class="arrow"/>
+  <text x="990" y="88" class="small start">final LayerNorm → Linear d_model → vocab</text>
+  <g>
+    <rect x="990" y="100" width="30" height="14" fill="#e3f2fd" class="cell"/><rect x="1020" y="100" width="30" height="14" fill="#e3f2fd" class="cell"/>
+    <rect x="990" y="114" width="30" height="14" fill="#e8f5e9" class="cell"/><rect x="1020" y="114" width="30" height="14" fill="#e8f5e9" class="cell"/>
+    <rect x="990" y="128" width="30" height="14" fill="#fff8e1" class="cell"/><rect x="1020" y="128" width="30" height="14" fill="#fff8e1" class="cell"/>
+    <rect x="990" y="142" width="30" height="14" fill="#fce4ec" class="cell"/><rect x="1020" y="142" width="30" height="14" fill="#fce4ec" class="cell"/>
+    <rect x="990" y="156" width="30" height="14" fill="#ede7f6" class="cell"/><rect x="1020" y="156" width="30" height="14" fill="#ede7f6" class="cell"/>
+    <rect x="990" y="170" width="30" height="14" fill="#e0f2f1" class="cell"/><rect x="1020" y="170" width="30" height="14" fill="#e0f2f1" class="cell"/>
+  </g>
+  <text x="1050" y="122" class="small start">65 logits per row —</text>
+  <text x="1050" y="135" class="small start">a score for every symbol</text>
+  <text x="1050" y="148" class="small start">of the vocabulary, at</text>
+  <text x="1050" y="161" class="small start">every position</text>
+  <text x="1050" y="186" class="small start">logits [batch, context, vocab]</text>
+  <text x="1025" y="212" class="small">8,385 parameters</text>
+
+  <!-- ================= what the rows mean ================= -->
+  <text x="40" y="292" class="note">Row t of the logits is the model's guess for the token at position t + 1, made from tokens 0 … t only (the causal mask inside every attention head). Training (M7) compares</text>
+  <text x="40" y="310" class="note">each row with the actual next token and adjusts every one of the 826,433 numbers by gradient descent; generation (M8) turns a row into a probability distribution and samples from it,</text>
+  <text x="40" y="328" class="note">appends the chosen token, and runs the whole model again — the model has no loop, the process around it does.</text>
+
+  <!-- ================= where the parameters are ================= -->
+  <text x="40" y="368" class="small start">Where the parameters are (reference configuration). Bar lengths are to scale: 920 pixels for the largest, 526,848.</text>
+  <rect x="60" y="382" width="460" height="18" fill="#e3f2fd"/><text x="528" y="395" class="small start">attention — 4 projections × 4 blocks: 264,192   (32.0%)</text>
+  <rect x="60" y="406" width="920" height="18" fill="#e8f5e9"/><text x="988" y="419" class="small start">MLP — 2 matrices × 4 blocks: 526,848   (63.7%)</text>
+  <rect x="60" y="430" width="4" height="18" fill="#eceff1"/><text x="72" y="443" class="small start">layer norms: 2,304   (0.3%)</text>
+  <rect x="60" y="454" width="43" height="18" fill="#fff3e0"/><text x="111" y="467" class="small start">token + position embeddings: 24,704   (3.0%)</text>
+  <rect x="60" y="478" width="15" height="18" fill="#e0f2f1"/><text x="83" y="491" class="small start">logits head: 8,385   (1.0%)</text>
+  <text x="60" y="521" class="note">Two thirds of a GPT's parameters are in the MLPs — the part that is "just" a dense network (§2.3). Attention routes information between positions; the MLP thinks about it.</text>
+  <text x="60" y="539" class="note">Bars: docs/diagrams/gpt-model.svg; numbers: `dotnet run --project src/LittleLM.Cli -- inspect` and experiments/gpt.cs.</text>
+</svg>

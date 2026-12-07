@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  LittleLM — Explainer diagram: one Transformer block (milestone M6), the pre-norm design.
+  Shapes and formulas are the ones in src/LittleLM.Core/Layers/TransformerBlock.cs. Open in a browser.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 600" width="1200" height="600" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#37474f"/>
+    </marker>
+    <style>
+      .title { font-size: 22px; font-weight: 600; fill: #102027; }
+      .small { font-size: 11px; fill: #546e7a; text-anchor: middle; }
+      .note  { font-size: 12px; fill: #546e7a; font-style: italic; }
+      .sym   { font-size: 14px; font-weight: 600; fill: #263238; text-anchor: middle; font-family: Consolas, Menlo, monospace; }
+      .formula { font-size: 15px; font-weight: 600; fill: #263238; font-family: Consolas, Menlo, monospace; }
+      .start { text-anchor: start; }
+      .end { text-anchor: end; }
+      .sub    { fill: #eceff1; stroke: #78909c; }
+      .attn   { fill: #e3f2fd; stroke: #1e88e5; }
+      .mlp    { fill: #e8f5e9; stroke: #43a047; }
+      .arrow  { stroke: #37474f; stroke-width: 1.6; fill: none; marker-end: url(#arrow); }
+      .flow   { stroke: #fb8c00; stroke-width: 3; fill: none; }
+      .flowarrow { stroke: #fb8c00; stroke-width: 3; fill: none; marker-end: url(#arrowOrange); }
+    </style>
+    <marker id="arrowOrange" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#fb8c00"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="600" fill="#ffffff"/>
+
+  <!-- header -->
+  <text x="40" y="40" class="title">One Transformer block — a stream that flows through, plus two corrections added to it</text>
+  <text x="40" y="64" class="formula">y = x + Attention(LayerNorm₁(x))          z = y + MLP(LayerNorm₂(y))</text>
+  <text x="40" y="84" class="note">Orange: the residual stream — never normalised, never replaced, only added to. Grey: layer norms. Blue and green: the two sub-layers. Shapes are [batch, context, d_model]; one position is one row.</text>
+
+  <!-- ================= row 1: attention, left to right ================= -->
+  <text x="60" y="152" class="small start">x in</text>
+  <text x="60" y="166" class="small start">embeddings + positions</text>
+
+  <!-- the split: upper lane to the sub-layer, lower lane is the shortcut -->
+  <path d="M120,160 L120,140 L206,140" class="flow"/>
+  <path d="M120,160 L120,200 L760,200 L760,156" class="flowarrow"/>
+
+  <!-- LN1 -->
+  <rect x="210" y="118" width="120" height="44" rx="4" class="sub"/>
+  <text x="270" y="136" class="sym">LayerNorm₁</text>
+  <text x="270" y="153" class="small">standardises each row</text>
+  <path d="M330,140 L356,140" class="arrow"/>
+
+  <!-- attention -->
+  <rect x="360" y="100" width="190" height="80" rx="4" class="attn"/>
+  <text x="455" y="124" class="sym">Attention</text>
+  <text x="455" y="141" class="small">every position gathers from</text>
+  <text x="455" y="154" class="small">the positions before it</text>
+  <text x="455" y="171" class="small">writes through a small W_o</text>
+  <path d="M550,140 L744,140" class="arrow"/>
+
+  <!-- first addition -->
+  <circle cx="760" cy="140" r="12" fill="#ffffff" stroke="#fb8c00" stroke-width="3"/>
+  <text x="760" y="145" class="sym">+</text>
+  <text x="760" y="112" class="small">y = x + …</text>
+  <text x="440" y="218" class="small">the shortcut: x itself, untouched, added to whatever the sub-layer produced</text>
+
+  <!-- the stream turns down into row 2 -->
+  <path d="M772,140 L840,140 L840,280 L814,280" class="flowarrow"/>
+  <text x="852" y="214" class="small start">y, the new stream</text>
+
+  <!-- ================= row 2: MLP, right to left ================= -->
+  
+  <path d="M840,280 L840,320 L300,320 L300,316" class="flowarrow"/>
+
+  <!-- LN2 -->
+  <rect x="690" y="258" width="120" height="44" rx="4" class="sub"/>
+  <text x="750" y="276" class="sym">LayerNorm₂</text>
+  <text x="750" y="293" class="small">standardises each row</text>
+  <path d="M690,280 L664,280" class="arrow"/>
+
+  <!-- MLP -->
+  <rect x="460" y="240" width="200" height="80" rx="4" class="mlp"/>
+  <text x="560" y="264" class="sym">MLP</text>
+  <text x="560" y="281" class="small">128 → 512 → 128 with GELU</text>
+  <text x="560" y="294" class="small">each position on its own</text>
+  <text x="560" y="307" class="small">writes through a small W₂</text>
+  <path d="M460,280 L316,280" class="arrow"/>
+
+  <!-- second addition -->
+  <circle cx="300" cy="300" r="12" fill="#ffffff" stroke="#fb8c00" stroke-width="3"/>
+  <text x="300" y="305" class="sym">+</text>
+  <text x="282" y="305" class="small end">z = y + …</text>
+  <text x="580" y="338" class="small">again: y itself, added to whatever the MLP produced</text>
+
+  <!-- out -->
+  <path d="M300,312 L300,380" class="flowarrow"/>
+  <text x="320" y="392" class="small start">z out — the next block's x (or, after the last block: final LayerNorm → logits head)</text>
+
+  <!-- ================= notes ================= -->
+  <text x="40" y="440" class="note">Why the shortcut? A block does not transform its input; it adds a correction. Both output projections are initialised small (0.02 / √(2·n_layers)), so a fresh</text>
+  <text x="40" y="458" class="note">block is almost the identity, and the gradient of the loss reaches the embeddings through n blocks without being squashed by each of them (experiments/gpt.cs: three blocks</text>
+  <text x="40" y="476" class="note">memorise a sentence as reliably as one). Stacking blocks without the x + … additions would make every extra layer learn "pass my input through" as well as its own job.</text>
+  <text x="40" y="504" class="note">Why normalise the sub-layer's input and not the stream? Attention scores and the MLP are sensitive to the scale of their input; a normalised copy keeps them in a healthy range</text>
+  <text x="40" y="522" class="note">whatever the embeddings and the previous blocks produce. Normalising the stream itself would erase what the shortcut is there to preserve.</text>
+  <text x="40" y="550" class="note">"Pre-norm" = normalise before each sub-layer, as drawn. The original 2017 Transformer normalised after the addition ("post-norm"); pre-norm trains deep stacks more easily.</text>
+</svg>
