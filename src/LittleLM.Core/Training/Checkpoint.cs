@@ -2,10 +2,12 @@ using System.Buffers.Binary;
 
 namespace LittleLM.Core;
 
+/// <summary>A model loaded from a checkpoint, with the tokenizer it was trained with.</summary>
+public sealed record LoadedModel(Gpt Model, Tokenizer Tokenizer);
+
 /// <summary>
-/// Saves and loads a trained model: the configuration followed by every parameter, as raw little-endian
-/// floats. Nothing else — no optimiser state, no tokeniser (ours is rebuilt from the corpus in a
-/// deterministic order, so the same corpus always gives the same IDs).
+/// Saves and loads a trained model: the configuration, its vocabulary and every parameter, as raw
+/// little-endian values. Nothing else — no optimiser state (resuming a run mid-schedule is not a goal).
 /// </summary>
 /// <remarks>
 /// <para>
@@ -14,19 +16,31 @@ namespace LittleLM.Core;
 /// including a script that imports a checkpoint from another framework (M10).
 /// </para>
 /// <para>
-/// Format: the ASCII magic <c>LTLM</c>, an int32 format version (1), the configuration (seven int32: vocab,
-/// context, d_model, layers, heads, d_ff or −1 for "4 × d_model", and a float32 init std), an int32 count of
-/// parameter tensors, then for each tensor an int32 length and that many float32.
+/// Format (version 2): the ASCII magic <c>LTLM</c>, an int32 format version, the configuration (six int32:
+/// vocab, context, d_model, layers, heads, d_ff or −1 for "4 × d_model", then a float32 init std), the
+/// vocabulary (an int32 count and that many UTF-16 code units, in ID order), an int32 count of parameter
+/// tensors, then for each tensor an int32 length and that many float32. The vocabulary is 134 bytes for Shakespeare.
+/// </para>
+/// <para>
+/// Version 1 (M7) stored no vocabulary and relied on rebuilding it from the corpus. Generation (M8) must
+/// decode without the corpus, so the characters travel with the weights (D-038); a version-1 file is refused
+/// with a message saying so.
 /// </para>
 /// </remarks>
 public static class Checkpoint
 {
     private static readonly byte[] Magic = "LTLM"u8.ToArray();
-    private const int Version = 1;
+    private const int Version = 2;
 
-    /// <summary>Writes <paramref name="model"/> to <paramref name="path"/> (overwriting).</summary>
-    public static void Save(Gpt model, string path)
+    /// <summary>Writes <paramref name="model"/> and the <paramref name="tokenizer"/> it was trained with to
+    /// <paramref name="path"/> (overwriting).</summary>
+    public static void Save(Gpt model, Tokenizer tokenizer, string path)
     {
+        if (tokenizer.VocabSize != model.Config.VocabSize)
+        {
+            throw new ArgumentException($"The tokenizer has {tokenizer.VocabSize} symbols, the model a vocabulary of {model.Config.VocabSize}.");
+        }
+
         using var writer = new BinaryWriter(File.Create(path));
         writer.Write(Magic);
         writer.Write(Version);
@@ -38,6 +52,12 @@ public static class Checkpoint
         writer.Write(c.NHeads);
         writer.Write(c.DFeedForward ?? -1);
         writer.Write(c.InitStd);
+        writer.Write(tokenizer.VocabSize);
+        foreach (var ch in tokenizer.Characters)
+        {
+            writer.Write((ushort)ch);   // two bytes per code unit, whatever the character
+        }
+
         var parameters = model.Parameters();
         writer.Write(parameters.Count);
         foreach (var p in parameters)
@@ -51,10 +71,11 @@ public static class Checkpoint
     }
 
     /// <summary>
-    /// Builds a model from the configuration in <paramref name="path"/> and copies the stored parameters into it.
-    /// <paramref name="random"/> only seeds the initialisation that is overwritten immediately.
+    /// Builds a model from the configuration in <paramref name="path"/> and copies the stored parameters into it,
+    /// together with the tokenizer it was trained with. <paramref name="random"/> only seeds the
+    /// initialisation that is overwritten immediately.
     /// </summary>
-    public static Gpt Load(string path, Random random)
+    public static LoadedModel Load(string path, Random random)
     {
         using var reader = new BinaryReader(File.OpenRead(path));
         if (!reader.ReadBytes(4).AsSpan().SequenceEqual(Magic))
@@ -62,9 +83,12 @@ public static class Checkpoint
             throw new InvalidDataException($"{path} is not a LittleLM checkpoint (missing the LTLM magic).");
         }
 
-        if (reader.ReadInt32() != Version)
+        var version = reader.ReadInt32();
+        if (version != Version)
         {
-            throw new InvalidDataException($"{path} uses a checkpoint format this build cannot read.");
+            throw new InvalidDataException(version == 1
+                ? $"{path} was written by milestone 7, before checkpoints carried a vocabulary; train the model again to sample from it."
+                : $"{path} uses checkpoint format version {version}, which this build cannot read.");
         }
 
         var vocab = reader.ReadInt32();
@@ -74,6 +98,17 @@ public static class Checkpoint
         var heads = reader.ReadInt32();
         var feedForward = reader.ReadInt32();
         var initStd = reader.ReadSingle();
+        var count = reader.ReadInt32();
+        var characters = new char[count];
+        for (var i = 0; i < count; i++)
+        {
+            characters[i] = (char)reader.ReadUInt16();
+        }
+        if (characters.Length != vocab)
+        {
+            throw new InvalidDataException($"{path}: the vocabulary of {characters.Length} symbols does not match a model with {vocab}.");
+        }
+
         var config = new GptConfig(vocab, context, dModel, layers, heads, feedForward >= 0 ? feedForward : null, initStd);
         var model = new Gpt(config, random);
         var parameters = model.Parameters();
@@ -96,6 +131,6 @@ public static class Checkpoint
             }
         }
 
-        return model;
+        return new LoadedModel(model, Tokenizer.FromCharacters(new string(characters)));
     }
 }

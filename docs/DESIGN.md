@@ -3,7 +3,7 @@
 > A step-by-step reconstruction of a GPT-style language model in C# / .NET 11, for education.
 > This document is the source of truth for *why* and *how* we build what we build. It is updated at every milestone.
 
-**Status:** M7 complete. **Next:** M8 — Generation. **Last updated:** milestone 7.
+**Status:** M8 complete. **Next:** M9 — Performance. **Last updated:** milestone 8.
 
 ---
 
@@ -307,6 +307,34 @@ though training is fully parallel over positions. This asymmetry (parallel train
 defining property of autoregressive language models. `temperature`, `top_k` and nucleus sampling are ways of
 controlling how adventurous the sampling is; they change *which* token is picked, not the model.
 
+**As built in M8**, the two lines inside the loop are `Text/Sampler.cs` and the loop around them is
+`Text/Generator.cs`:
+
+- `Generator.Generate(model, tokenizer, prompt, maxTokens, random, options)` runs the model on the last
+  `ContextLength` tokens (a longer prompt is cut to those), takes the logits of the *last* position, asks the
+  sampler for a token, appends it, and repeats — one forward pass per character, under `GradMode.NoGrad()`.
+- `Sampler.Probabilities(logits, options)` is the `sample(p, …)` line in four steps (D-039): **temperature**
+  (divide the logits by `T`; `T = 0` is greedy decoding, the arg-max, which is also what `T → 0` approaches),
+  **top-k** (keep the `k` highest scores, set the rest to −∞ before the softmax, so they get exactly 0), a
+  numerically stable **softmax**, then the **nucleus** (keep the most likely tokens until their probability
+  reaches `p`, drop the rest, renormalise). `Sampler.Draw` turns one uniform random number into one token.
+- The CLI's `sample` command loads a checkpoint (which since M8 carries its vocabulary, D-038) and prints
+  characters as they are produced; the defaults are temperature 0.8 and top-k 40, nanoGPT-like values for a
+  65-symbol vocabulary.
+
+Three facts worth knowing about the result:
+
+- **Greedy decoding repeats itself.** After 200 training steps the most likely continuation of "The" is " the", and
+  the most likely continuation of "the" is " the" again: `The the the the …`. Sampling from the distribution
+  breaks the loop, at the price of stranger mistakes; this is the trade-off the three knobs control.
+- **The filters remove the long tail, not the head.** A character model at this stage gives every one of the 65
+  symbols a little probability; a symbol at 1 % is drawn once in a hundred characters and is mostly wrong. Top-k
+  cuts at a fixed count, the nucleus at a fixed probability mass, so the nucleus keeps fewer candidates when the
+  model is sure and more when it is guessing.
+- **Generation costs one forward pass per token.** Each pass runs over the whole context window, so a token costs
+  as much as a training step of a batch of one: 300 tokens take about a second for the small model in a Release build.
+  A KV cache would make each pass cost one position instead of 64 (M10, D-040).
+
 ---
 
 ## 5. Milestones
@@ -537,11 +565,43 @@ acceptance criteria are met and this document is updated.
   - **Picture.** [`diagrams/training-loop.svg`](diagrams/training-loop.svg) shows the six parts of one step around
     the data they come from, with the warm-up/cosine curve drawn from the schedule's own formula.
 
-### M8 — Generation
+### M8 — Generation ✅
 - **Concept:** sampling from a distribution; controlling randomness; the autoregressive loop.
 - **Deliverables:** `Sampler` with greedy, temperature, top-k and nucleus (top-p); `generate(prompt, maxTokens)`.
 - **Acceptance:** greedy decoding is deterministic for a fixed model; temperature → 0 approaches greedy;
   top-k = 1 equals greedy; generated text of 300 tokens runs in reasonable time.
+- **Outcome (done):** 282 tests green (+27), build clean. Files: `Text/Sampler.cs` (`SamplingOptions`,
+  `Sampler.ArgMax` / `Probabilities` / `Draw`), `Text/Generator.cs` (`Generator.Generate`, `NextTokenDistribution`),
+  `Training/Checkpoint.cs` version 2 (carries the vocabulary, `LoadedModel`), CLI `sample`. Experiment:
+  `experiments/sample.cs`. Tests: `SamplerTests`. Picture: [`diagrams/sampling.svg`](diagrams/sampling.svg).
+  Numbers from the small model trained for the default 1,000 steps (held-out loss 2.06).
+  - **All four acceptance criteria are tests.** `GreedyGenerationIsDeterministicForAFixedModel`,
+    `TemperatureTowardsZeroApproachesGreedy` (at `T = 1e-3` all 30 generated tokens equal the greedy ones),
+    `TopOneEqualsGreedyGeneration`, and `ThreeHundredTokensTakeSecondsNotMinutes` (300 tokens of the one-block
+    test model in well under a second; the CLI generates 300 characters from the small model in 1.1 s in a
+    Release build, 2.8 s in Debug).
+  - **Greedy repeats; sampling does not.** After "ROMEO:" the greedy continuation of the 1,000-step model is
+    `And the the the the … so the the …`; the same model with temperature 0.3 gives `And the the me the pon
+    the his hare and …`; at the CLI default (0.8, top-k 40) `And ought hen me he; ip thou you of an and sible
+    at / Mull othise and you en hamstret Oond noth,` — English-looking, meaningless, with Shakespeare's line
+    breaks, punctuation and a speaker's colon.
+  - **How sure the model is varies by position.** After "ROMEO:" it gives the newline 99 %; a few characters into
+    a word its nucleus of 0.9 holds 2 to 18 candidates. A top-k of 40 holds 40 regardless: on average 8.3 against
+    40 along a 30-step greedy continuation (`experiments/sample.cs`).
+  - **Two real bugs, both caught by hand-computed tests.** (1) `new SamplingOptions()` on a `record struct` with a
+    primary constructor and no parameterless constructor is `default` — a temperature of 0, i.e. greedy — so
+    three "plain softmax" tests got `[0, 1]`. The type now has an explicit parameterless constructor and a comment.
+    (2) The nucleus walked *unnormalised* softmax values, so the first token alone reached any `p` and the nucleus
+    was always one token. (The tests that caught it expected `[0.625, 0.375, 0]` and got `[1, 0, 0]`.)
+  - **Hand arithmetic wrong three times, and float32 once more.** exp(−100) is 1e−44 in float32, not 0; ties in
+    `ArgMax` go to the lower index (the test expected the second of three equal scores); and a nucleus of exactly
+    0.8 over probabilities 0.5 + 0.3 keeps all three tokens, because 0.5 + 0.3 is 0.79999998 in float32 — the
+    test now uses 0.79. `BinaryWriter.Write(char)` writes UTF-8, one byte for ASCII, so the vocabulary is
+    written as 2-byte code units, so its size is predictable: 4 bytes for the count and 2 per symbol (the
+    header arithmetic in the test went 16 → 138 → 134 bytes before it matched the file).
+  - **Checkpoint version 2.** A model that cannot look up its IDs is useless at generation time, so the 65
+    characters travel with the weights (D-038). A version-1 file is refused with a message that says to retrain
+    (`CheckpointRefusesAVersionWithoutAVocabulary`).
 
 ### M9 — Performance
 - **Concept:** where the time actually goes; SIMD; allocations; parallelism.
@@ -569,12 +629,12 @@ global.json                       # pins the .NET 11 SDK and the Microsoft.Testi
 src/LittleLM.Core/                # the library: everything educational
   Autograd/     Tensor.Autograd.cs, GradMode.cs, Functions.cs
   Layers/       ILayer.cs, Init.cs, Linear.cs, Mlp.cs, Embedding.cs, Attention.cs, LayerNorm.cs, TransformerBlock.cs
-  Text/         Tokenizer.cs (as built; Sampler.cs arrives with M8)
+  Text/         Tokenizer.cs, Sampler.cs (a distribution from logits, a draw), Generator.cs (the loop)
   Model/        Gpt.cs, GptConfig.cs                 (as built)
   Training/     Losses.cs, Train.cs, Optimizer.cs (Sgd, AdamW), LRSchedule.cs, DataLoader.cs (Batch, Baselines),
                  Trainer.cs, Checkpoint.cs   (as built)
   (Tensor.cs, TensorMath.cs, Format.cs, VectorMath.cs sit at the root of the project)
-src/LittleLM.Cli/                 # inspect (M6), train (M7), sample (M8)
+src/LittleLM.Cli/                 # inspect (M6), train (M7), sample (M8) — all built
 tests/LittleLM.Tests/             # xUnit v3; one test class per component, plus GradCheckTests
 experiments/                      # single-file apps: dotnet run experiments/xxx.cs
 docs/DESIGN.md
@@ -722,6 +782,7 @@ make the educational code *clearer*, never for their own sake:
 | Collection expressions `[1, 2, 3]` | Readable shape literals (`new Tensor([2, 3])`). |
 | Primary constructors | `Linear(int in, int out)` without boilerplate. |
 | `readonly record struct` for `Shape` | Cheap, immutable shape values. |
+| `readonly record struct` with default values (`SamplingOptions(Temperature = 1f, …)`) | Named arguments read as the knob they are: `new SamplingOptions(TopK: 1)`. Pitfall recorded in M8: without an explicit parameterless constructor `new SamplingOptions()` is `default` — every knob 0 — not the primary constructor's defaults. |
 | File-based apps (`dotnet run x.cs`, `#:project` directive) | Single-file experiments that need no project of their own but can reference `LittleLM.Core` (used in `experiments/`). |
 | `Random` generic APIs (`NextSingle`, `NextInteger`) | Seeded, reproducible initialisation. |
 
@@ -772,6 +833,9 @@ Short, dated decisions with their rationale. Changed decisions are recorded, not
 | D-035 | A checkpoint is the configuration (7 int32/float32) followed by every parameter as raw little-endian float32, behind a 4-byte magic and a version; no optimiser state, no tokeniser | 4 bytes per number and nothing else: a 318 KB file that any reader of little-endian floats can load, including a script importing a checkpoint from another framework (M10). The tokeniser is rebuilt from the corpus deterministically, so it does not need storing. Optimiser state is deliberately left out: resuming a run mid-schedule is not a goal | JSON; a `.bin`-per-tensor layout; storing Adam's moments (triples the file for a feature nobody needs yet) |
 | D-036 | Dropout stays at 0 (D-008 revisited): it was discussed in M7 and not implemented | Dropout is a regulariser, and the signal for it is a training loss that keeps falling while the held-out loss rises. After 600 steps the small model is at 2.17 on training text and 2.21 on held-out text — no gap to close. The rule is kept: when the gap appears (a larger model, more steps), dropout is added with a measurement before and after | 0.1 as in GPT-2 — "because GPT-2 does it", without a symptom to treat |
 | D-037 | The training loop fails loudly: `Trainer.Step` throws with the step number on a non-finite loss; `Optimizer.Step` throws on a parameter without a gradient; `Trainer` refuses an optimiser that does not hold exactly the model's parameters | A NaN loss logged for a thousand steps looks like a learning-rate problem and wastes an hour; an unused parameter or a missing `ZeroGrad` is a wiring bug, not noise. The checks cost nothing per step, and both failure modes appeared during M7: an infinite loss at lr 10, and a test whose gradient accumulated because it forgot `ZeroGrad` | Logging `NaN` and continuing; skipping parameters without a gradient silently |
+| D-038 | A checkpoint (format version 2) carries the vocabulary: the characters in ID order, 2 bytes each, between the configuration and the parameters; version-1 files are refused with a message that says to retrain | M7 stored no tokenizer because the same corpus always rebuilds the same IDs — but `sample` must decode without the corpus, and a model whose IDs cannot be looked up is useless. 134 bytes for Shakespeare against a dependency on a 1 MB download at generation time | Rebuilding the tokenizer from `--data` at sampling time (works, but couples generating to the training corpus); storing the whole corpus in the file |
+| D-039 | Sampling applies temperature, then top-k, then the softmax, then the nucleus; the nucleus is the *smallest* set of most likely tokens whose probability reaches `p`; `temperature ≤ 0` (and top-k 1) is greedy; ties at a cut go to the lower index | A logit cut before the softmax is a probability cut (the softmax is monotone) and skips exponentials for tokens about to be dropped; the nucleus needs probabilities, so it must follow. nanoGPT keeps a token when the probability *before* it exceeds `p`, which can leave the nucleus one token larger than "the smallest set that reaches p"; ours is the definition in the literature and is never empty. Breaking ties by index keeps "greedy is deterministic" true even for a model that cannot decide | Applying top-k after the softmax (same result, more work); nanoGPT's off-by-one nucleus; a temperature of exactly 0 as a shortcut only — kept, since `T → 0` and `T = 0` must agree |
+| D-040 | Generation recomputes the model on the whole context window for every token — `Generator` is a static loop over `Gpt.Forward`, not a cache inside the model | The clearest possible picture of the autoregressive loop from design §4.2: one pass, one prediction, append, repeat, with nothing hidden in a layer's state. It costs a pass over 64 positions per token instead of 1; a KV cache is the M10 exercise that changes exactly that and nothing else | A KV cache now (hides the loop the milestone exists to teach); batched generation (irrelevant for one text) |
 
 ---
 
@@ -798,8 +862,10 @@ Short, dated decisions with their rationale. Changed decisions are recorded, not
 | **Key** | A position's "advertisement": the vector a query is compared with to score how relevant that position is. |
 | **Query** | A position's "question": the vector compared with every key to decide where to look. |
 | **Value** | What a position passes on if it is attended to; the output is the attention-weighted average of values. |
+| **Greedy decoding** | Always taking the most likely token (`arg-max`); deterministic, and prone to repeating itself. |
 | **Gradient** | The derivative of the loss with respect to a parameter; the direction to move against. |
 | **Layer norm** | Per-position normalisation that keeps activations in a healthy range. |
+| **Nucleus (top-p) sampling** | Keeping the smallest set of most likely tokens whose probabilities sum to at least `p`, renormalising, and drawing from that. |
 | **Learning-rate schedule** | The learning rate per step: a linear warm-up, then a decay to a fraction of the peak (`LRSchedule`). |
 | **Logit** | Unnormalised score for a vocabulary entry, before softmax. |
 | **Logits head** | The final linear layer (`d_model → vocab`) that produces the logits; also called the output head. |
@@ -812,11 +878,13 @@ Short, dated decisions with their rationale. Changed decisions are recorded, not
 | **Perplexity** | `e^loss`: how many equally likely symbols the model is as uncertain between. A loss of 4.17 is 65 symbols, 2.44 is 11.5. |
 | **Residual connection** | `x + SubLayer(x)`: a shortcut around a sub-layer that makes deep stacks trainable. |
 | **Softmax** | Turns logits into a probability distribution that sums to 1. |
+| **Sampling** | Choosing the next token at random in proportion to its probability, instead of always taking the most likely one. |
 | **Scaled dot-product attention** | `softmax(q·kᵀ/√d)·v`: the attention formula. |
 | **Self-attention** | Attention whose queries, keys and values all come from the same sequence. |
 | **Temperature** | Divisor applied to logits before softmax; higher = more random sampling. |
 | **Token** | The atomic unit of text the model sees (here: a character). |
 | **Top-k / nucleus** | Sampling filters that keep only the k most probable / the smallest set summing to p tokens. |
+| **Top-k sampling** | Keeping only the `k` most likely tokens before drawing. |
 | **Weight (parameter)** | A learned multiplier on a connection between neurons. |
 | **Weight (attention)** | A data-dependent number from the attention softmax; not learned. |
 | **Warm-up** | The first steps of training at a fraction of the peak learning rate, while the optimiser's averages fill. |
@@ -855,6 +923,7 @@ into ChatGPT. M5 lands attention, M6 the block, M7 the optimiser and the schedul
 | **AdamW** (Adam with decoupled weight decay) — the optimiser that trains every GPT | M7 | Kingma & Ba 2014; Loshchilov & Hutter 2017 | ❌ plain SGD or momentum |
 | **Learning-rate warm-up and cosine decay** | M7 | Warm-up: Vaswani et al. 2017; cosine decay: Loshchilov & Hutter 2017 | ❌ a constant rate |
 | **Pretraining a decoder-only Transformer** on next-token prediction over a corpus, with a held-out split to see it learn | M7 | Radford et al. 2018 (GPT-1); held-out splits since the 1980s | ⚠️ the split yes, the model no |
+| **Sampling from a trained model**: greedy, temperature, top-k, nucleus filtering — and the autoregressive loop that feeds each token back | M8 | Holtzman et al. 2019 (nucleus); Fan et al. 2018 (top-k); sampling from softmax since the 1990s | ⚠️ the loop yes, from an RNN |
 
 ### 9.2 What is still to come — and when it was invented
 
@@ -863,7 +932,6 @@ into ChatGPT. M5 lands attention, M6 the block, M7 the optimiser and the schedul
 | Weight tying — **not adopted** (the logits head stays a separate matrix; see the remarks on `Gpt`) | M7 | Press & Wolf 2017; GPT-2 2019 |
 | Dropout — **discussed, not implemented** (D-036) | M7, or when overfitting appears | Srivastava et al. 2014 |
 | Subword tokenisation (BPE) — a stretch goal; we stay character-level | M10 | Sennrich et al. 2016 |
-| **Sampling from a trained model**: greedy, temperature, top-k, nucleus | M8 | Holtzman et al. 2019 (nucleus); sampling since the 1990s |
 | KV cache for generation | M10 | ~2018 |
 | Not planned: RMSNorm, RoPE, SwiGLU, bf16 training, scaling laws, RLHF | — | 2019–2022 |
 
@@ -883,6 +951,11 @@ is what lets M5 add attention without re-deriving the whole network by hand.
 - Vaswani, A. et al. (2017). [*Attention Is All You Need*](https://arxiv.org/abs/1706.03762). NeurIPS 2017. — The Transformer. §3 is our blueprint.
 - Radford, A. et al. (2019). [*Language Models are Unsupervised Multitask Learners*](https://cdn.openai.com/better-language-models/language_models_are_unsupervised_multitask_learners.pdf). — GPT-2; the decoder-only architecture we copy.
 - Radford, A. et al. (2018). [*Improving Language Understanding by Generative Pre-Training*](https://cdn.openai.com/research-covers/language-unsupervised/language_understanding_paper.pdf). — GPT-1.
+
+**Sampling**
+
+- Holtzman, A. et al. (2019). [*The Curious Case of Neural Text Degeneration*](https://arxiv.org/abs/1904.09751). ICLR 2020. — Why greedy and unfiltered sampling both fail, and nucleus sampling. D-039.
+- Fan, A. et al. (2018). [*Hierarchical Neural Story Generation*](https://arxiv.org/abs/1805.04833). — Top-k sampling.
 
 **Optimisation and regularisation**
 

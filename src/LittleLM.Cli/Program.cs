@@ -3,7 +3,7 @@
 namespace LittleLM.Cli;
 
 /// <summary>
-/// Command-line front end: <c>inspect</c> (M6) and <c>train</c> (M7); <c>sample</c> arrives with M8.
+/// Command-line front end: <c>inspect</c> (M6), <c>train</c> (M7) and <c>sample</c> (M8).
 /// </summary>
 public static class Program
 {
@@ -29,9 +29,7 @@ public static class Program
             case "train":
                 return Train(args[1..]);
             case "sample":
-                Console.Error.WriteLine("'sample' is not implemented yet. It arrives with milestone M8 — Generation.");
-                Console.Error.WriteLine("See docs/DESIGN.md for the roadmap.");
-                return 2;
+                return Sample(args[1..]);
         }
 
         Console.Error.WriteLine($"Unknown command '{args[0]}'.");
@@ -150,11 +148,58 @@ public static class Program
             var final = trainer.Validate(loader);
             Console.WriteLine();
             Console.WriteLine($"Final validation loss {final:F3} — {(final < bigram ? "below" : "not below")} the bigram baseline ({bigram:F3}), {(final < unigram ? "below" : "not below")} the unigram baseline ({unigram:F3}).");
-            Checkpoint.Save(model, output);
+            Checkpoint.Save(model, tokenizer, output);
             Console.WriteLine($"Saved to {output} ({new FileInfo(output).Length / 1024f / 1024f:F1} MB).");
             return 0;
         }
-        catch (Exception ex) when (ex is ArgumentException or FormatException or OverflowException or InvalidOperationException)
+        catch (Exception ex) when (ex is ArgumentException or FormatException or OverflowException or InvalidOperationException or IOException or InvalidDataException)
+        {
+            return Fail(ex.Message);
+        }
+    }
+
+    /// <summary>
+    /// Generates text from a saved checkpoint: one forward pass per character, printed as it is produced. The
+    /// prompt must be written with characters the model's vocabulary knows (for Tiny Shakespeare: plain
+    /// upper and lower case, punctuation, spaces and newlines).
+    /// </summary>
+    private static int Sample(string[] args)
+    {
+        try
+        {
+            var o = Options(args, ["--checkpoint", "--prompt", "--max-tokens", "--temperature", "--top-k", "--top-p", "--seed"]);
+            var checkpoint = o.GetValueOrDefault("--checkpoint", "littlelm.lm");
+            if (!File.Exists(checkpoint))
+            {
+                return Fail($"'{checkpoint}' not found. Train one first: dotnet run --project src/LittleLM.Cli -- train");
+            }
+
+            var prompt = o.GetValueOrDefault("--prompt", "ROMEO:");
+            var maxTokens = Get(o, "--max-tokens", 300);
+            var temperature = Get(o, "--temperature", 0.8f);
+            var topK = Get(o, "--top-k", 40);
+            var topP = Get(o, "--top-p", -1f);
+            var seed = Get(o, "--seed", -1);
+            var options = new SamplingOptions(temperature, topK > 0 ? topK : null, topP >= 0f ? topP : null);
+            var loaded = Checkpoint.Load(checkpoint, new Random(seed >= 0 ? seed : Environment.TickCount));
+            var model = loaded.Model;
+            var tokenizer = loaded.Tokenizer;
+
+            Console.WriteLine($"{model.Config} — {model.ParameterCount():N0} parameters from {checkpoint}");
+            Console.WriteLine(options.Temperature <= 0f
+                ? "greedy decoding: always the most likely character"
+                : $"temperature {temperature:0.00}{(topK > 0 ? $", top-k {topK}" : "")}{(topP >= 0f ? $", nucleus {topP:0.00}" : "")}, seed {(seed >= 0 ? seed : "from the clock")}");
+            Console.WriteLine();
+
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            var text = Generator.Generate(model, tokenizer, prompt, maxTokens, new Random(seed >= 0 ? seed + 1 : Environment.TickCount), options, Console.Write);
+            clock.Stop();
+            Console.WriteLine();
+            Console.WriteLine();
+            Console.WriteLine($"{maxTokens} characters in {clock.Elapsed.TotalSeconds:F1} s ({maxTokens / clock.Elapsed.TotalSeconds:F0} characters/s; one forward pass per character, the cost M9 and M10 bring down).");
+            return 0;
+        }
+        catch (Exception ex) when (ex is ArgumentException or FormatException or OverflowException or InvalidOperationException or InvalidDataException)
         {
             return Fail(ex.Message);
         }
@@ -190,6 +235,12 @@ public static class Program
         Console.WriteLine("                   (default: the ≈80k 'small' configuration)       --log-every N log line every N steps  (50)");
         Console.WriteLine("  --context N --d-model N --layers N --heads N --d-ff N   architecture overrides  --val-every N  validation every N steps (200)");
         Console.WriteLine("  --out PATH        checkpoint to write (littlelm.lm)");
+        Console.WriteLine();
+        Console.WriteLine("sample options:");
+        Console.WriteLine("  --checkpoint PATH  the model to sample from (littlelm.lm)       --temperature F  divide the logits (0.8; 0 = greedy)");
+        Console.WriteLine("  --prompt TEXT     the text to continue (\"ROMEO:\")                --top-k N        keep the N best characters  (40; 0 = all)");
+        Console.WriteLine("  --max-tokens N    characters to generate (300)                     --top-p F        nucleus: smallest set of characters summing to p (off)");
+        Console.WriteLine("  --seed N          seed for the draws (the clock)");
         Console.WriteLine();
         Console.WriteLine("Options:");
         Console.WriteLine("  --version   Print version information");

@@ -1,0 +1,262 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  LittleLM — Explainer diagram: generation (milestone M8) — the autoregressive loop, and how one position's
+  logits become a token under temperature, top-k and nucleus sampling. The numbers are those of
+  src/LittleLM.Core/Text/Sampler.cs on the illustrative logits named in the picture. Open in a browser.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 650" width="1200" height="650" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#37474f"/>
+    </marker>
+    <style>
+      .title    { font-size: 22px; font-weight: 600; fill: #102027; }
+      .note     { font-size: 12px; fill: #546e7a; font-style: italic; }
+      .body     { font-size: 12px; fill: #263238; }
+      .code     { font-size: 12px; fill: #546e7a; font-family: Consolas, Menlo, monospace; }
+      .heading  { font-size: 15px; font-weight: 600; fill: #102027; }
+      .number   { font-size: 13px; font-weight: 600; fill: #ffffff; text-anchor: middle; }
+      .chart    { font-size: 13px; font-weight: 600; fill: #102027; text-anchor: middle; }
+      .sub      { font-size: 11px; fill: #546e7a; text-anchor: middle; }
+      .pct      { font-size: 10px; fill: #37474f; text-anchor: middle; }
+      .tok      { font-size: 11px; fill: #546e7a; text-anchor: middle; font-family: Consolas, Menlo, monospace; }
+      .label    { font-size: 11px; fill: #546e7a; }
+      .box      { fill: #ffffff; stroke-width: 1.5; }
+      .data     { stroke: #fb8c00; }
+      .model    { stroke: #1e88e5; }
+      .optim    { stroke: #43a047; }
+      .badgeData  { fill: #fb8c00; }
+      .badgeModel { fill: #1e88e5; }
+      .badgeOptim { fill: #43a047; }
+      .arrow   { stroke: #37474f; stroke-width: 2; fill: none; marker-end: url(#arrow); }
+      .return  { stroke: #fb8c00; stroke-width: 2; fill: none; marker-end: url(#arrowOrange); stroke-dasharray: 6 4; }
+      .bar     { fill: #90caf9; stroke: #1e88e5; stroke-width: 1; }
+      .barCut  { fill: #eceff1; stroke: #b0bec5; stroke-width: 1; }
+      .axis    { stroke: #78909c; stroke-width: 1; }
+      .kept    { fill: #43a047; }
+    </style>
+    <marker id="arrowOrange" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#fb8c00"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="650" fill="#ffffff"/>
+
+  <!-- header -->
+  <text x="20" y="38" class="title">Generation — the loop around the network, and how one position's scores become a token</text>
+  <text x="20" y="62" class="note">Blue: the model (M5–M7). Green: the three sampling knobs (M8). Orange: the text. Each generated character is appended and fed back: training is parallel over positions, this is not.</text>
+
+  <!-- ================= row 1 (left to right) ================= -->
+
+  <!-- 1 -->
+  <rect x="20" y="120" width="260" height="100" rx="6" class="box data"/>
+  <circle cx="42" cy="142" r="13" class="badgeData"/>
+  <text x="42" y="147" class="number">1</text>
+  <text x="64" y="147" class="heading">The text so far</text>
+  <text x="32" y="170" class="body">the prompt, then every character</text>
+  <text x="32" y="186" class="body">generated so far — cut to the</text>
+  <text x="32" y="202" class="body">last 64, the model's window</text>
+  <text x="32" y="215" class="code" style="font-size: 10px">ids = (prompt + generated)[-64..]</text>
+
+  <path d="M280,170 L316,170" class="arrow"/>
+
+  <!-- 2 -->
+  <rect x="320" y="120" width="260" height="100" rx="6" class="box model"/>
+  <circle cx="342" cy="142" r="13" class="badgeModel"/>
+  <text x="342" y="147" class="number">2</text>
+  <text x="364" y="147" class="heading">One forward pass</text>
+  <text x="332" y="170" class="body">the model scores all 65 symbols at</text>
+  <text x="332" y="186" class="body">every position; only the last</text>
+  <text x="332" y="202" class="body">position's scores are needed</text>
+  <text x="332" y="215" class="code" style="font-size: 10px">logits[last]   shape [65]</text>
+
+  <path d="M580,170 L616,170" class="arrow"/>
+
+  <!-- 3 -->
+  <rect x="620" y="120" width="260" height="100" rx="6" class="box optim"/>
+  <circle cx="642" cy="142" r="13" class="badgeOptim"/>
+  <text x="642" y="147" class="number">3</text>
+  <text x="664" y="147" class="heading">÷ temperature</text>
+  <text x="632" y="170" class="body">T = 1: the model's own distribution.</text>
+  <text x="632" y="186" class="body">T → 0: only the best token survives.</text>
+  <text x="632" y="202" class="body">T → ∞: every token equally likely.</text>
+  <text x="632" y="215" class="code" style="font-size: 10px">scores := logits[last] / T</text>
+
+  <path d="M880,170 L916,170" class="arrow"/>
+
+  <!-- 4 -->
+  <rect x="920" y="120" width="260" height="100" rx="6" class="box optim"/>
+  <circle cx="942" cy="142" r="13" class="badgeOptim"/>
+  <text x="942" y="147" class="number">4</text>
+  <text x="964" y="147" class="heading">top-k</text>
+  <text x="932" y="170" class="body">keep the k highest scores, set the</text>
+  <text x="932" y="186" class="body">rest to −∞ (probability 0 after</text>
+  <text x="932" y="202" class="body">the softmax). k = 1 is greedy</text>
+  <text x="932" y="215" class="code" style="font-size: 10px">keep the best 40 of 65</text>
+
+  <!-- right side: down -->
+  <path d="M1050,220 L1050,446" class="arrow"/>
+
+  <!-- ================= row 2 (right to left) ================= -->
+
+  <!-- 5 -->
+  <rect x="920" y="450" width="260" height="100" rx="6" class="box model"/>
+  <circle cx="942" cy="472" r="13" class="badgeModel"/>
+  <text x="942" y="477" class="number">5</text>
+  <text x="964" y="477" class="heading">Softmax</text>
+  <text x="932" y="500" class="body">scores → probabilities that sum</text>
+  <text x="932" y="516" class="body">to 1; the largest exponent is 0,</text>
+  <text x="932" y="532" class="body">so nothing overflows</text>
+  <text x="932" y="545" class="code" style="font-size: 10px">p_i = e^s_i / Σ e^s_j</text>
+
+  <path d="M920,500 L886,500" class="arrow"/>
+
+  <!-- 6 -->
+  <rect x="620" y="450" width="260" height="100" rx="6" class="box optim"/>
+  <circle cx="642" cy="472" r="13" class="badgeOptim"/>
+  <text x="642" y="477" class="number">6</text>
+  <text x="664" y="477" class="heading">Nucleus (top-p)</text>
+  <text x="632" y="500" class="body">keep the most likely tokens until</text>
+  <text x="632" y="516" class="body">their probabilities reach p, drop</text>
+  <text x="632" y="532" class="body">the rest, renormalise. Adaptive:</text>
+  <text x="632" y="545" class="code" style="font-size: 10px">p = 0.9 — few when sure, many when not</text>
+
+  <path d="M620,500 L586,500" class="arrow"/>
+
+  <!-- 7 -->
+  <rect x="320" y="450" width="260" height="100" rx="6" class="box optim"/>
+  <circle cx="342" cy="472" r="13" class="badgeOptim"/>
+  <text x="342" y="477" class="number">7</text>
+  <text x="364" y="477" class="heading">Draw one token</text>
+  <text x="332" y="500" class="body">a uniform number in [0, 1) falls</text>
+  <text x="332" y="516" class="body">in exactly one token's slice of</text>
+  <text x="332" y="532" class="body">the probability bar</text>
+  <text x="332" y="545" class="code" style="font-size: 10px">next := draw(p, random)</text>
+
+  <path d="M320,500 L286,500" class="arrow"/>
+
+  <!-- 8 -->
+  <rect x="20" y="450" width="260" height="100" rx="6" class="box data"/>
+  <circle cx="42" cy="472" r="13" class="badgeData"/>
+  <text x="42" y="477" class="number">8</text>
+  <text x="64" y="477" class="heading">Append, and repeat</text>
+  <text x="32" y="500" class="body">the chosen character joins the</text>
+  <text x="32" y="516" class="body">text, and the loop starts again</text>
+  <text x="32" y="532" class="body">with it — one forward pass per</text>
+  <text x="32" y="545" class="code" style="font-size: 10px">generated += c;  cost: 1 pass per character</text>
+
+  <!-- back up the left side -->
+  <path d="M150,450 L150,440 L12,440 L12,236 L150,236 L150,226" class="return"/>
+  <text x="24" y="335" class="label" transform="rotate(-90 24 335)" text-anchor="middle">back to step 1</text>
+
+  <!-- ================= middle band: one distribution, four knobs ================= -->
+
+  <text x="330" y="262" class="label" style="font-weight: 600; fill: #102027; font-size: 13px">The same logits [2.0, 1.5, 1.0, 0.2, 0, −0.5, −1, −1.5] for symbols a … h, as four settings see them</text>
+
+  <text x="408" y="284" class="chart">temperature 1 — the model</text>
+  <text x="408" y="298" class="sub">softmax of the logits; a has 41 %</text>
+  <rect x="330" y="361" width="16" height="41" class="bar"/>
+  <text x="338" y="357" class="pct">41</text>
+  <text x="338" y="418" class="tok">a</text>
+  <rect x="350" y="377" width="16" height="25" class="bar"/>
+  <text x="358" y="373" class="pct">25</text>
+  <text x="358" y="418" class="tok">b</text>
+  <rect x="370" y="387" width="16" height="15" class="bar"/>
+  <text x="378" y="383" class="pct">15</text>
+  <text x="378" y="418" class="tok">c</text>
+  <rect x="390" y="395" width="16" height="7" class="bar"/>
+  <text x="398" y="391" class="pct">7</text>
+  <text x="398" y="418" class="tok">d</text>
+  <rect x="410" y="396" width="16" height="6" class="bar"/>
+  <text x="418" y="392" class="pct">6</text>
+  <text x="418" y="418" class="tok">e</text>
+  <rect x="430" y="399" width="16" height="3" class="bar"/>
+  <text x="438" y="395" class="pct">3</text>
+  <text x="438" y="418" class="tok">f</text>
+  <rect x="450" y="400" width="16" height="2" class="bar"/>
+  <text x="458" y="396" class="pct">2</text>
+  <text x="458" y="418" class="tok">g</text>
+  <rect x="470" y="401" width="16" height="1" class="bar"/>
+  <text x="478" y="397" class="pct">1</text>
+  <text x="478" y="418" class="tok">h</text>
+  <line x1="326" y1="402" x2="490" y2="402" class="axis"/>
+
+  <text x="623" y="284" class="chart">temperature 0.5 — cold</text>
+  <text x="623" y="298" class="sub">logits doubled: a has 64 %</text>
+  <rect x="545" y="338" width="16" height="64" class="bar"/>
+  <text x="553" y="334" class="pct">64</text>
+  <text x="553" y="418" class="tok">a</text>
+  <rect x="565" y="378" width="16" height="24" class="bar"/>
+  <text x="573" y="374" class="pct">24</text>
+  <text x="573" y="418" class="tok">b</text>
+  <rect x="585" y="393" width="16" height="9" class="bar"/>
+  <text x="593" y="389" class="pct">9</text>
+  <text x="593" y="418" class="tok">c</text>
+  <rect x="605" y="400" width="16" height="2" class="bar"/>
+  <text x="613" y="396" class="pct">2</text>
+  <text x="613" y="418" class="tok">d</text>
+  <rect x="625" y="401" width="16" height="1" class="bar"/>
+  <text x="633" y="397" class="pct">1</text>
+  <text x="633" y="418" class="tok">e</text>
+  <rect x="645" y="402" width="16" height="0" class="bar"/>
+  <text x="653" y="418" class="tok">f</text>
+  <rect x="665" y="402" width="16" height="0" class="bar"/>
+  <text x="673" y="418" class="tok">g</text>
+  <rect x="685" y="402" width="16" height="0" class="bar"/>
+  <text x="693" y="418" class="tok">h</text>
+  <line x1="541" y1="402" x2="705" y2="402" class="axis"/>
+
+  <text x="838" y="284" class="chart">top-k 3 — a fixed cut</text>
+  <text x="838" y="298" class="sub">the 3 best, renormalised: 51, 31, 19 %</text>
+  <rect x="760" y="351" width="16" height="51" class="bar"/>
+  <text x="768" y="347" class="pct">51</text>
+  <text x="768" y="418" class="tok">a</text>
+  <rect x="780" y="371" width="16" height="31" class="bar"/>
+  <text x="788" y="367" class="pct">31</text>
+  <text x="788" y="418" class="tok">b</text>
+  <rect x="800" y="383" width="16" height="19" class="bar"/>
+  <text x="808" y="379" class="pct">19</text>
+  <text x="808" y="418" class="tok">c</text>
+  <rect x="820" y="401" width="16" height="1" class="barCut"/>
+  <text x="828" y="418" class="tok">d</text>
+  <rect x="840" y="401" width="16" height="1" class="barCut"/>
+  <text x="848" y="418" class="tok">e</text>
+  <rect x="860" y="401" width="16" height="1" class="barCut"/>
+  <text x="868" y="418" class="tok">f</text>
+  <rect x="880" y="401" width="16" height="1" class="barCut"/>
+  <text x="888" y="418" class="tok">g</text>
+  <rect x="900" y="401" width="16" height="1" class="barCut"/>
+  <text x="908" y="418" class="tok">h</text>
+  <line x1="756" y1="402" x2="920" y2="402" class="axis"/>
+
+  <text x="1053" y="284" class="chart">nucleus 0.9 — an adaptive cut</text>
+  <text x="1053" y="298" class="sub">the fewest that reach 90 %: 5 of 8</text>
+  <rect x="975" y="358" width="16" height="44" class="bar"/>
+  <text x="983" y="354" class="pct">44</text>
+  <text x="983" y="418" class="tok">a</text>
+  <rect x="995" y="375" width="16" height="27" class="bar"/>
+  <text x="1003" y="371" class="pct">27</text>
+  <text x="1003" y="418" class="tok">b</text>
+  <rect x="1015" y="386" width="16" height="16" class="bar"/>
+  <text x="1023" y="382" class="pct">16</text>
+  <text x="1023" y="418" class="tok">c</text>
+  <rect x="1035" y="395" width="16" height="7" class="bar"/>
+  <text x="1043" y="391" class="pct">7</text>
+  <text x="1043" y="418" class="tok">d</text>
+  <rect x="1055" y="396" width="16" height="6" class="bar"/>
+  <text x="1063" y="392" class="pct">6</text>
+  <text x="1063" y="418" class="tok">e</text>
+  <rect x="1075" y="401" width="16" height="1" class="barCut"/>
+  <text x="1083" y="418" class="tok">f</text>
+  <rect x="1095" y="401" width="16" height="1" class="barCut"/>
+  <text x="1103" y="418" class="tok">g</text>
+  <rect x="1115" y="401" width="16" height="1" class="barCut"/>
+  <text x="1123" y="418" class="tok">h</text>
+  <line x1="971" y1="402" x2="1135" y2="402" class="axis"/>
+
+
+  <!-- footnote -->
+  <text x="20" y="580" class="note">The filters remove the long tail: a symbol with 1 % probability is drawn once in a hundred characters, and rare symbols are mostly wrong. Top-k cuts at a fixed count,</text>
+  <text x="20" y="598" class="note">the nucleus at a fixed probability mass — so it keeps more when the model is unsure. Greedy decoding (temperature 0, or top-k 1) always takes the left-most bar, and repeats itself.</text>
+  <text x="20" y="622" class="note">Measured: 300 characters take 1.1 s from the 79,553-parameter model (Release), one forward pass each; a KV cache (M10) would make each pass cost one position instead of 64.</text>
+</svg>

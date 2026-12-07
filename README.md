@@ -24,6 +24,7 @@ they are plain text and need no tools.
 | [`transformer-block.svg`](docs/diagrams/transformer-block.svg) | One Transformer block: the residual stream flowing through untouched while attention and an MLP each add a correction to a normalised copy of it (pre-norm) |
 | [`gpt-model.svg`](docs/diagrams/gpt-model.svg) | The whole model from tokens to logits, with shapes at every stage, and where the 826,433 parameters are |
 | [`training-loop.svg`](docs/diagrams/training-loop.svg) | One step of training — sample a batch, forward, backward, set the learning rate, update, measure — around the train/validation split, with the warm-up/cosine learning-rate curve drawn from its formula |
+| [`sampling.svg`](docs/diagrams/sampling.svg) | The generation loop — the text so far, one forward pass, ÷ temperature, top-k, softmax, nucleus, draw, append — and the same eight logits drawn as bars under each setting |
 
 ## Why?
 
@@ -38,11 +39,11 @@ thousand to ~1M parameters) that can be trained on a laptop in minutes on a smal
 *Tiny Shakespeare*, and will generate plausible-looking text:
 
 ```
-dotnet run --project src/LittleLM.Cli -- train --data data/tiny-shakespeare.txt --steps 200   # works today (about 2 minutes)
-dotnet run --project src/LittleLM.Cli -- sample --prompt "ROMEO:" --max-tokens 300            # milestone M8
+dotnet run --project src/LittleLM.Cli -- train --data data/tiny-shakespeare.txt --steps 200   # ≈ 2 minutes (Debug), writes littlelm.lm
+dotnet run --project src/LittleLM.Cli -- sample --prompt "ROMEO:" --max-tokens 300            # continues the prompt, character by character
 ```
 
-*(The `sample` command is the target interface of milestone M8; `train` runs as shown.)*
+*(Both commands run as shown; `sample` has options for temperature, top-k and nucleus sampling — see **Generating** below.)*
 
 ## Roadmap
 
@@ -59,13 +60,14 @@ deliverables and acceptance criteria for each are in the [design document](docs/
 | M5 | ✅ Attention | Queries, keys, values, causal masking, multi-head attention |
 | M6 | ✅ Transformer block | Residual connections, layer norm, stacking blocks, output head |
 | M7 | ✅ Training a GPT | Next-token prediction over a batch, AdamW, learning-rate warm-up and decay, baselines, overfitting and the validation split |
-| M8 | Generation | Sampling, temperature, top-k / nucleus, the autoregressive loop |
+| M8 | ✅ Generation | The autoregressive loop, greedy decoding, temperature, top-k and nucleus sampling, what a checkpoint must carry |
 | M9 | Performance | SIMD with `Vector<T>`, allocations, parallelism, profiling |
 | M10 | Stretch goals | Checkpoint import, evaluation, KV cache, mixed precision |
 
-**Current status: M7 done — the model trains on Tiny Shakespeare.** The small configuration (79,553 parameters)
-reaches a held-out loss of 2.44 in 200 steps and 2.20 in 600, against 3.35 for a letter count and 2.48 for a
-"previous letter" count; its output is English-looking gibberish. Next up: M8, generating from a checkpoint.
+**Current status: M8 done — the model trains on Tiny Shakespeare and generates from a checkpoint.** The small
+configuration (79,553 parameters) reaches a held-out loss of 2.44 in 200 steps and 2.20 in 600, against 3.35 for
+a letter count and 2.48 for a "previous letter" count; its output is English-looking gibberish. Next up: M9,
+making the training step faster.
 
 ## Project layout
 
@@ -107,8 +109,10 @@ dotnet run experiments/embeddings.cs              # M4: tokens, lookup tables, p
 dotnet run experiments/attention.cs               # M5: the causal mask, √d scaling, a head that learns to look at the previous token
 dotnet run experiments/gpt.cs                      # M6: where the parameters are, an untrained model's guesses, a model memorising a sentence, the cost of a step
 dotnet run experiments/train.cs                    # M7: the baselines, the overfit sanity check, a loss curve in characters, what a trained model says, SGD against AdamW
+dotnet run experiments/sample.cs                   # M8: the model's next-character distribution, the same seed under each sampling strategy, how many candidates top-k and the nucleus keep
 dotnet run --project src/LittleLM.Cli -- inspect   # M6: the structure and parameter count of the reference model (try --layers 2 --heads 8)
 dotnet run --project src/LittleLM.Cli -- train     # M7: train the small model on Tiny Shakespeare for 1,000 steps and save littlelm.lm (≈ 9 minutes)
+dotnet run --project src/LittleLM.Cli -- sample    # M8: continue "ROMEO:" from littlelm.lm, 300 characters at temperature 0.8 with top-k 40
 ```
 
 ### Training
@@ -131,6 +135,22 @@ Baselines on the held-out 111,540 tokens: unigram 3.347, bigram 2.482 (a model m
 Options (all optional): `--steps`, `--batch`, `--lr`, `--warmup`, `--weight-decay`, `--seed`, `--out`, and the
 architecture overrides `--context --d-model --layers --heads --d-ff`; `--reference` trains the 826,433-parameter
 configuration of the design document instead of the small default. See `--help` for the defaults.
+
+### Generating
+
+`sample` loads a checkpoint (which carries its own vocabulary, so the corpus is not needed), runs the model on
+the prompt, and prints characters as it generates them — one forward pass per character:
+
+```bash
+dotnet run --project src/LittleLM.Cli -- sample --prompt "ROMEO:" --max-tokens 300 --temperature 0.8 --top-k 40 --seed 1
+dotnet run --project src/LittleLM.Cli -- sample --temperature 0          # greedy: always the most likely character (deterministic)
+dotnet run --project src/LittleLM.Cli -- sample --top-p 0.9              # nucleus: keep the fewest characters that reach 90 % probability
+```
+
+The knobs change which character is *picked*, not the model. Greedy decoding (`--temperature 0`) always takes the
+most likely character and repeats itself; a temperature above 1 makes the choice more random, below 1 more
+decisive; `--top-k N` keeps only the N best candidates; `--top-p F` keeps the fewest that together reach that
+probability. The same `--seed` reproduces a run exactly.
 
 ### Training data
 

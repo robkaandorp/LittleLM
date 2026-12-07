@@ -413,24 +413,28 @@ public sealed class TrainerTests
     [Fact]
     public void CheckpointRoundTripsEveryParameterAndThePrediction()
     {
-        var model = TinyModel(45, 16);
-        var batch = new Batch(Enumerable.Range(0, 32).Select(i => i % 45).ToArray(), new int[32], 1, 32);
+        var tokenizer = Tokenizer.FromText("ROMEO: the quick brown fox\n");
+        var model = TinyModel(tokenizer.VocabSize, 16);
+        var batch = new Batch(Enumerable.Range(0, 32).Select(i => i % tokenizer.VocabSize).ToArray(), new int[32], 1, 32);
         var original = model.Forward(batch.Inputs, 1);
         var path = Path.Combine(Path.GetTempPath(), $"littlelm-{Guid.NewGuid():N}.lm");
         try
         {
-            Checkpoint.Save(model, path);
+            Checkpoint.Save(model, tokenizer, path);
             var reloaded = Checkpoint.Load(path, new Random(99));
-            var reloadedLogits = reloaded.Forward(batch.Inputs, 1);
+            var reloadedLogits = reloaded.Model.Forward(batch.Inputs, 1);
 
-            Assert.Equal(model.Config, reloaded.Config);
-            Assert.Equal(model.ParameterCount(), reloaded.ParameterCount());
-            foreach (var (a, b) in model.Parameters().Zip(reloaded.Parameters()))
+            Assert.Equal(model.Config, reloaded.Model.Config);
+            Assert.Equal(model.ParameterCount(), reloaded.Model.ParameterCount());
+            foreach (var (a, b) in model.Parameters().Zip(reloaded.Model.Parameters()))
             {
                 Assert.Equal(a.Data, b.Data);
             }
 
             Assert.Equal(original.Data, reloadedLogits.Data);
+            Assert.Equal(tokenizer.VocabSize, reloaded.Tokenizer.VocabSize);   // the vocabulary travels with the weights
+            Assert.Equal("R", reloaded.Tokenizer.CharOf(tokenizer.IdOf('R')).ToString());
+            Assert.Equal("ROMEO:\n", reloaded.Tokenizer.Decode(tokenizer.Encode("ROMEO:\n")));
         }
         finally
         {
@@ -441,15 +445,17 @@ public sealed class TrainerTests
     [Fact]
     public void CheckpointIsFourBytesPerNumberAndNothingElse()
     {
-        // 4 magic + 4 version + 7·4 configuration + 4 tensor count = 40 bytes, then per tensor 4 length + 4·values.
+        // 4 magic + 4 version + 7·4 configuration + 4 vocabulary count + 2·45 characters + 4 tensor count = 134 bytes
+        // then per tensor 4 length + 4·values.
+        var tokenizer = Tokenizer.FromCharacters(new string(Enumerable.Range(32, 45).Select(i => (char)i).ToArray()));
         var model = TinyModel(45, 17);
         var path = Path.Combine(Path.GetTempPath(), $"littlelm-{Guid.NewGuid():N}.lm");
         try
         {
-            Checkpoint.Save(model, path);
+            Checkpoint.Save(model, tokenizer, path);
             var tensors = model.Parameters().Count;
 
-            Assert.Equal(40 + 4 * tensors + 4L * model.ParameterCount(), new FileInfo(path).Length);
+            Assert.Equal(134 + 4 * tensors + 4L * model.ParameterCount(), new FileInfo(path).Length);
         }
         finally
         {
@@ -457,6 +463,31 @@ public sealed class TrainerTests
         }
     }
 
+    [Fact]
+    public void CheckpointRefusesAVersionWithoutAVocabulary()
+    {
+        // Milestone 7 wrote version 1: the same layout without the vocabulary. Rewriting the version field of a
+        // current file back to 1 must fail with a message that says what to do, not with a garbled model.
+        var tokenizer = Tokenizer.FromCharacters(new string(Enumerable.Range(32, 45).Select(i => (char)i).ToArray()));
+        var model = TinyModel(45, 18);
+        var path = Path.Combine(Path.GetTempPath(), $"littlelm-{Guid.NewGuid():N}.lm");
+        try
+        {
+            Checkpoint.Save(model, tokenizer, path);
+            using (var stream = File.Open(path, FileMode.Open))
+            {
+                stream.Position = 4;   // after the magic
+                stream.WriteByte(1);
+            }
+
+            var error = Assert.Throws<InvalidDataException>(() => Checkpoint.Load(path, new Random(1)));
+            Assert.Contains("milestone 7", error.Message);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
     [Fact]
     public void CheckpointLoadRejectsOtherFiles()
     {
