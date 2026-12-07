@@ -58,3 +58,6 @@ nunit-*.xml
 
 # Training corpora are downloaded, not committed
 data/
+
+# Trained checkpoints are built, not committed
+*.lm

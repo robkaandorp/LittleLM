@@ -1,0 +1,152 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  LittleLM — Explainer diagram: one step of training (milestone M7), and the loop it sits in.
+  Shapes, formulas and the measured numbers are the ones in src/LittleLM.Core/Training/ and experiments/train.cs.
+  Open in a browser.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 760" width="1200" height="760" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#37474f"/>
+    </marker>
+    <style>
+      .title    { font-size: 22px; font-weight: 600; fill: #102027; }
+      .note     { font-size: 12px; fill: #546e7a; font-style: italic; }
+      .body     { font-size: 12px; fill: #263238; }
+      .code     { font-size: 12px; fill: #546e7a; font-family: Consolas, Menlo, monospace; }
+      .heading  { font-size: 16px; font-weight: 600; fill: #102027; }
+      .number   { font-size: 13px; font-weight: 600; fill: #ffffff; text-anchor: middle; }
+      .label    { font-size: 12px; fill: #37474f; }
+      .center   { font-size: 14px; fill: #263238; text-anchor: middle; }
+      .centerBig{ font-size: 19px; font-weight: 600; fill: #102027; text-anchor: middle; }
+      .small    { font-size: 11px; fill: #546e7a; text-anchor: middle; }
+      .tiny     { font-size: 10px; fill: #546e7a; }
+      .box      { fill: #ffffff; stroke-width: 1.5; }
+      .data     { stroke: #fb8c00; }
+      .model    { stroke: #1e88e5; }
+      .optim    { stroke: #43a047; }
+      .badgeData  { fill: #fb8c00; }
+      .badgeModel { fill: #1e88e5; }
+      .badgeOptim { fill: #43a047; }
+      .arrow   { stroke: #37474f; stroke-width: 2; fill: none; marker-end: url(#arrow); }
+      .train   { fill: #fff3e0; stroke: #fb8c00; }
+      .heldout { fill: #eceff1; stroke: #78909c; }
+      .curve   { fill: none; stroke: #2e7d32; stroke-width: 2.2; }
+      .guide   { stroke: #b0bec5; stroke-width: 1; stroke-dasharray: 4 3; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="760" fill="#ffffff"/>
+
+  <!-- header -->
+  <text x="20" y="38" class="title">Training a GPT — one step of the loop, repeated until the loss stops falling</text>
+  <text x="20" y="62" class="note">Blue: the model (M5–M6) computing a loss and its gradients. Green: the optimiser, the learning-rate schedule and the measurement (M7). Orange: the data.</text>
+  <text x="20" y="80" class="note">Numbers are for the "small" configuration (79,553 parameters) on Tiny Shakespeare, as measured by experiments/train.cs.</text>
+
+  <!-- ================= row 1 ================= -->
+
+  <!-- 1 sample a batch -->
+  <rect x="20" y="120" width="320" height="140" rx="6" class="box data"/>
+  <circle cx="44" cy="146" r="14" class="badgeData"/>
+  <text x="44" y="151" class="number">1</text>
+  <text x="68" y="151" class="heading">Sample a batch</text>
+  <text x="34" y="178" class="body">inputs   [16, 64]   random windows of the text</text>
+  <text x="34" y="196" class="body">targets  [16, 64]   each character's successor:</text>
+  <text x="34" y="214" class="body">the same window, shifted one to the left</text>
+  <text x="34" y="248" class="code">DataLoader.NextBatch()</text>
+
+  <path d="M340,190 L434,190" class="arrow"/>
+
+  <!-- 2 forward -->
+  <rect x="440" y="120" width="320" height="140" rx="6" class="box model"/>
+  <circle cx="464" cy="146" r="14" class="badgeModel"/>
+  <text x="464" y="151" class="number">2</text>
+  <text x="488" y="151" class="heading">Forward: the loss</text>
+  <text x="454" y="178" class="body">embeddings → 2 blocks → head: the logits</text>
+  <text x="454" y="196" class="body">[16, 64, 65], a score per symbol per position</text>
+  <text x="454" y="214" class="body">cross-entropy against the targets: one</text>
+  <text x="454" y="232" class="body">number, the mean loss (4.17 at the start)</text>
+  <text x="454" y="248" class="code">Gpt.LossOn(batch)</text>
+
+  <path d="M760,190 L854,190" class="arrow"/>
+
+  <!-- 3 backward -->
+  <rect x="860" y="120" width="320" height="140" rx="6" class="box model"/>
+  <circle cx="884" cy="146" r="14" class="badgeModel"/>
+  <text x="884" y="151" class="number">3</text>
+  <text x="908" y="151" class="heading">Backward: the gradients</text>
+  <text x="874" y="178" class="body">the chain rule through the recorded graph,</text>
+  <text x="874" y="196" class="body">from the loss back to every parameter:</text>
+  <text x="874" y="214" class="body">∂L/∂θ for all 79,553 numbers, in one pass</text>
+  <text x="874" y="232" class="body">with no hand-written derivative (M2)</text>
+  <text x="874" y="248" class="code">loss.Backward()</text>
+
+  <!-- right side: down -->
+  <path d="M1020,260 L1020,554" class="arrow"/>
+
+  <!-- ================= row 2 (right to left) ================= -->
+
+  <!-- 4 learning rate -->
+  <rect x="860" y="560" width="320" height="140" rx="6" class="box optim"/>
+  <circle cx="884" cy="586" r="14" class="badgeOptim"/>
+  <text x="884" y="591" class="number">4</text>
+  <text x="908" y="591" class="heading">Set the learning rate</text>
+  <text x="874" y="612" class="code">LRSchedule.WarmupCosine(3e-3, 100, 200)</text>
+  <text x="1010" y="628" class="tiny" text-anchor="middle">peak</text>
+  <line x1="880" y1="678" x2="1140" y2="678" class="guide"/>
+  <polyline transform="translate(880,632)" points="0,49.5 13,44.5 26,39.5 39,34.5 52,30 65,25 78,20 91,15.5 104,10.5 117,4.5 130,0 143,1.1 156,4.3 169,9.3 182,15.5 195,22.5 208,29.5 221,35.7 234,40.7 247,43.9 260,45" class="curve"/>
+  <text x="880" y="692" class="tiny">step 0</text>
+  <text x="1010" y="692" class="tiny" text-anchor="middle">100</text>
+  <text x="1140" y="692" class="tiny" text-anchor="end">200: a tenth</text>
+
+  <path d="M860,630 L766,630" class="arrow"/>
+
+  <!-- 5 update -->
+  <rect x="440" y="560" width="320" height="140" rx="6" class="box optim"/>
+  <circle cx="464" cy="586" r="14" class="badgeOptim"/>
+  <text x="464" y="591" class="number">5</text>
+  <text x="488" y="591" class="heading">Update the parameters</text>
+  <text x="454" y="618" class="body">AdamW: θ ← θ − lr·m̂/(√v̂ + ε) − lr·λ·θ</text>
+  <text x="454" y="636" class="body">m̂, v̂: the gradient's recent mean and its</text>
+  <text x="454" y="654" class="body">variance, so every step is about lr whatever</text>
+  <text x="454" y="672" class="body">its scale. Decay (λ) applies to matrices only.</text>
+  <text x="454" y="690" class="code">AdamW.Step()</text>
+
+  <path d="M440,630 L346,630" class="arrow"/>
+
+  <!-- 6 measure -->
+  <rect x="20" y="560" width="320" height="140" rx="6" class="box optim"/>
+  <circle cx="44" cy="586" r="14" class="badgeOptim"/>
+  <text x="44" y="591" class="number">6</text>
+  <text x="68" y="591" class="heading">Measure, log, repeat</text>
+  <text x="34" y="618" class="body">every 200 steps: the loss on the held-out</text>
+  <text x="34" y="636" class="body">text, on the same windows each time</text>
+  <text x="34" y="654" class="body">training loss ↓, held-out ↓: it learns</text>
+  <text x="34" y="672" class="body">training loss ↓, held-out ↑: it memorises</text>
+  <text x="34" y="690" class="code">Trainer.Validate(data)</text>
+
+  <!-- left side: up -->
+  <path d="M180,560 L180,266" class="arrow"/>
+  <text x="192" y="395" class="label">then repeat, with</text>
+  <text x="192" y="411" class="label">a new random batch</text>
+
+  <!-- ================= centre: the data split and the cost ================= -->
+
+  <text x="573" y="282" class="small">training text (90 %): every batch is 16 random windows from here</text>
+  <rect x="330" y="290" width="486" height="32" class="train"/>
+  <text x="573" y="311" class="label" text-anchor="middle">1,003,854 characters</text>
+  <rect x="816" y="290" width="54" height="32" class="heldout"/>
+  <text x="843" y="282" class="small">held-out</text>
+  <text x="843" y="346" class="small">(10 %) is never trained on;</text>
+  <text x="843" y="361" class="small">its loss is only measured</text>
+
+  <text x="560" y="410" class="centerBig">one step ≈ 0.5 s</text>
+  <text x="560" y="434" class="center">1,024 characters through forward, backward and update</text>
+  <text x="560" y="452" class="small">measured in a Debug build; Release is about 2.7× faster</text>
+  <text x="560" y="470" class="center">200 steps later: loss 2.44 on text the model never saw</text>
+  <text x="560" y="489" class="center">— below the bigram count model's 2.48, far from fluent</text>
+
+  <!-- footnote -->
+  <text x="20" y="732" class="note">The loss is the mean negative log-probability the model gives the next character: 4.17 is ln 65, "every symbol equally likely";</text>
+  <text x="20" y="750" class="note">2.44 is a perplexity of 11.5 — as uncertain as choosing between 11.5 symbols. The CLI.s `train` command runs the same loop for 1000 steps and saves a checkpoint.</text>
+</svg>

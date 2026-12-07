@@ -75,9 +75,20 @@ public sealed class Gpt : IParameterized
     }
 
     /// <summary>
-    /// The language-modelling objective: the mean cross-entropy of predicting, from every position
-    /// <c>t &lt; context − 1</c>, the token at <c>t + 1</c>. An untrained model scores about
+    /// The training objective on a <see cref="Batch"/>: the mean cross-entropy of predicting <c>Targets[b, t]</c>
+    /// from <c>Inputs[b, 0 … t]</c>, over every position of the batch. An untrained model scores about
     /// <c>ln(vocab)</c>; a perfect one 0. Returns a tensor of shape <c>[1]</c> to call <c>Backward()</c> on.
+    /// </summary>
+    public Tensor LossOn(Batch batch) =>
+        Functions.CrossEntropyLoss(
+            Forward(batch.Inputs, batch.BatchSize).Reshape(batch.BatchSize * batch.Context, Config.VocabSize),
+            batch.Targets);
+
+    /// <summary>
+    /// The same objective for a bare window of token IDs per row (<c>context</c> tokens, no targets given): here the
+    /// target of position <c>t</c> is the token at <c>t + 1</c> *within the window*, so the last position of each
+    /// row has no target and is not scored. <see cref="LossOn"/> is what training uses; this is the convenience
+    /// for a tensor of IDs alone.
     /// </summary>
     public Tensor NextTokenLoss(ReadOnlySpan<int> ids, int batch)
     {

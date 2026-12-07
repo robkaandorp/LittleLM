@@ -3,8 +3,7 @@
 namespace LittleLM.Cli;
 
 /// <summary>
-/// Command-line front end. <c>inspect</c> builds a model from a configuration and prints its structure
-/// and parameter count (M6). <c>train</c> and <c>sample</c> arrive with M7 and M8.
+/// Command-line front end: <c>inspect</c> (M6) and <c>train</c> (M7); <c>sample</c> arrives with M8.
 /// </summary>
 public static class Program
 {
@@ -23,22 +22,16 @@ public static class Program
         }
 
         var command = args[0].ToLowerInvariant();
-        var milestones = new Dictionary<string, string>
+        switch (command)
         {
-            ["train"] = "M7 — Training a GPT",
-            ["sample"] = "M8 — Generation",
-        };
-
-        if (milestones.TryGetValue(command, out var milestone))
-        {
-            Console.Error.WriteLine($"'{command}' is not implemented yet. It arrives with milestone {milestone}.");
-            Console.Error.WriteLine("See docs/DESIGN.md for the roadmap.");
-            return 2;
-        }
-
-        if (command == "inspect")
-        {
-            return Inspect(args[1..]);
+            case "inspect":
+                return Inspect(args[1..]);
+            case "train":
+                return Train(args[1..]);
+            case "sample":
+                Console.Error.WriteLine("'sample' is not implemented yet. It arrives with milestone M8 — Generation.");
+                Console.Error.WriteLine("See docs/DESIGN.md for the roadmap.");
+                return 2;
         }
 
         Console.Error.WriteLine($"Unknown command '{args[0]}'.");
@@ -46,58 +39,131 @@ public static class Program
         return 1;
     }
 
+    /// <summary>Maps <c>--name value</c> pairs onto a dictionary; <paramref name="numeric"/> names must parse.</summary>
+    private static Dictionary<string, string> Options(string[] args, string[] allowed)
+    {
+        var options = new Dictionary<string, string>();
+        for (var i = 0; i < args.Length; i++)
+        {
+            var name = args[i].ToLowerInvariant();
+            if (!allowed.Contains(name))
+            {
+                throw new ArgumentException($"Unknown option '{args[i]}'.");
+            }
+
+            if (i + 1 >= args.Length)
+            {
+                throw new ArgumentException($"{name} needs a value.");
+            }
+
+            options[name] = args[++i];
+        }
+
+        return options;
+    }
+
+    private static int Get(Dictionary<string, string> o, string name, int fallback) => o.TryGetValue(name, out var v) ? int.Parse(v, System.Globalization.CultureInfo.InvariantCulture) : fallback;
+
+    private static float Get(Dictionary<string, string> o, string name, float fallback) => o.TryGetValue(name, out var v) ? float.Parse(v, System.Globalization.CultureInfo.InvariantCulture) : fallback;
+
     /// <summary>
     /// Builds a model (without training it) and prints what it is made of. The default is the reference
     /// configuration of design §3.2; every dimension can be overridden to see how the count scales.
     /// </summary>
     private static int Inspect(string[] args)
     {
-        var vocab = 65;
-        var context = 128;
-        var dModel = 128;
-        var layers = 4;
-        var heads = 4;
-        int? feedForward = null;
         try
         {
-            for (var i = 0; i < args.Length; i++)
-            {
-                var option = args[i].ToLowerInvariant();
-                int Value()
-                {
-                    if (i + 1 >= args.Length || !int.TryParse(args[i + 1], out var parsed))
-                    {
-                        throw new ArgumentException($"{option} needs an integer.");
-                    }
-
-                    return parsed;
-                }
-
-                switch (option)
-                {
-                    case "--vocab": vocab = Value(); i++; break;
-                    case "--context": context = Value(); i++; break;
-                    case "--d-model": dModel = Value(); i++; break;
-                    case "--layers": layers = Value(); i++; break;
-                    case "--heads": heads = Value(); i++; break;
-                    case "--d-ff": feedForward = Value(); i++; break;
-                    default:
-                        Console.Error.WriteLine($"Unknown option '{args[i]}'.");
-                        Console.Error.WriteLine("Options: --vocab N --context N --d-model N --layers N --heads N --d-ff N");
-                        return 1;
-                }
-            }
-
-            var config = new GptConfig(vocab, context, dModel, layers, heads, feedForward);
-            var model = new Gpt(config, new Random(0));
+            var o = Options(args, ["--vocab", "--context", "--d-model", "--layers", "--heads", "--d-ff"]);
+            var dff = Get(o, "--d-ff", -1);
+            var model = new Gpt(new GptConfig(Get(o, "--vocab", 65), Get(o, "--context", 128), Get(o, "--d-model", 128), Get(o, "--layers", 4), Get(o, "--heads", 4), dff >= 0 ? dff : null), new Random(0));
             Console.Write(model.Describe());
             return 0;
         }
-        catch (ArgumentException ex)
+        catch (Exception ex) when (ex is ArgumentException or FormatException or OverflowException)
         {
-            Console.Error.WriteLine(ex.Message);
-            return 1;
+            return Fail(ex.Message);
         }
+    }
+
+    /// <summary>
+    /// Trains a model on a text corpus with next-token cross-entropy and saves the result. Prints the
+    /// unigram and bigram baselines first, then one line of the loss curve per log interval.
+    /// </summary>
+    private static int Train(string[] args)
+    {
+        try
+        {
+            var o = Options(args,
+                ["--data", "--steps", "--batch", "--context", "--d-model", "--layers", "--heads", "--d-ff", "--lr", "--warmup", "--weight-decay",
+                 "--seed", "--log-every", "--val-every", "--out", "--reference"]);
+            var data = o.GetValueOrDefault("--data", "data/tiny-shakespeare.txt");
+            if (!File.Exists(data))
+            {
+                return Fail($"'{data}' not found. Tiny Shakespeare: curl -o data/tiny-shakespeare.txt https://raw.githubusercontent.com/karpathy/char-rnn/master/data/tinyshakespeare/input.txt");
+            }
+
+            var text = File.ReadAllText(data);
+            var tokenizer = Tokenizer.FromText(text);
+            var config = o.ContainsKey("--reference")
+                ? GptConfig.Reference(tokenizer.VocabSize)
+                : GptConfig.Small(tokenizer.VocabSize);
+            var feedForward = Get(o, "--d-ff", config.DFeedForward ?? -1);
+            var modelConfig = new GptConfig(
+                tokenizer.VocabSize,
+                Get(o, "--context", config.ContextLength),
+                Get(o, "--d-model", config.DModel),
+                Get(o, "--layers", config.NLayers),
+                Get(o, "--heads", config.NHeads),
+                feedForward >= 0 ? feedForward : null);
+            var steps = Get(o, "--steps", 1000);
+            var batch = Get(o, "--batch", 16);
+            var lr = Get(o, "--lr", 3e-3f);
+            var warmup = Get(o, "--warmup", 100);
+            var seed = Get(o, "--seed", 1);
+            var logEvery = Get(o, "--log-every", 50);
+            var valEvery = Get(o, "--val-every", 200);
+            var output = o.GetValueOrDefault("--out", "littlelm.lm");
+
+            Console.WriteLine($"LittleLM — training on {data} ({text.Length:N0} characters, {tokenizer.VocabSize} symbols)");
+            Console.WriteLine(modelConfig);
+            var model = new Gpt(modelConfig, new Random(seed));
+            Console.WriteLine($"{model.ParameterCount():N0} parameters, {steps} steps of {batch} × {modelConfig.ContextLength} tokens, lr {lr} with {warmup} warmup steps and cosine decay");
+            Console.WriteLine();
+
+            var ids = tokenizer.Encode(text);
+            var loader = new DataLoader(ids, modelConfig.ContextLength, batch, new Random(seed));
+            var train = ids.AsSpan(0, loader.TrainEnd).ToArray();
+            var validation = ids.AsSpan(loader.TrainEnd).ToArray();
+            var unigram = Baselines.UnigramLoss(train, validation, tokenizer.VocabSize);
+            var bigram = Baselines.BigramLoss(train, validation, tokenizer.VocabSize);
+            Console.WriteLine($"Baselines on the held-out {loader.ValidationTokens:N0} tokens: unigram {unigram:F3}, bigram {bigram:F3} (a model must get below these to know anything about sequences)");
+            Console.WriteLine();
+            Console.WriteLine($"{"step",6} {"train",7} {"valid",7} {"lr",9} {"tok/s",7}");
+
+            var optimizer = new AdamW(model.Parameters(), lr, weightDecay: Get(o, "--weight-decay", 0.1f));
+            var schedule = LRSchedule.WarmupCosine(lr, warmup, steps);
+            var trainer = new Trainer(model, optimizer, schedule);
+            trainer.Fit(loader, steps, logEvery, valEvery, log =>
+                Console.WriteLine($"{log.Step,6} {log.TrainLoss,7:F3} {log.ValidationLoss,7:F3} {log.LearningRate,9:0.0e+0} {log.TokensPerSecond,7:F0}"));
+
+            var final = trainer.Validate(loader);
+            Console.WriteLine();
+            Console.WriteLine($"Final validation loss {final:F3} — {(final < bigram ? "below" : "not below")} the bigram baseline ({bigram:F3}), {(final < unigram ? "below" : "not below")} the unigram baseline ({unigram:F3}).");
+            Checkpoint.Save(model, output);
+            Console.WriteLine($"Saved to {output} ({new FileInfo(output).Length / 1024f / 1024f:F1} MB).");
+            return 0;
+        }
+        catch (Exception ex) when (ex is ArgumentException or FormatException or OverflowException or InvalidOperationException)
+        {
+            return Fail(ex.Message);
+        }
+    }
+
+    private static int Fail(string message)
+    {
+        Console.Error.WriteLine(message);
+        return 1;
     }
 
     private static void PrintHelp()
@@ -107,17 +173,23 @@ public static class Program
         Console.WriteLine("Usage: littlelm <command> [options]");
         Console.WriteLine();
         Console.WriteLine("Commands:");
-        Console.WriteLine("  inspect     Print a model's structure and parameter count  (milestone M6)");
-        Console.WriteLine("  train       Train the model on a corpus                   (milestone M7)");
-        Console.WriteLine("  sample      Generate text from a trained model            (milestone M8)");
+        Console.WriteLine("  inspect     Print a model's structure and parameter count          (milestone M6)");
+        Console.WriteLine("  train       Train the model on a text corpus and save a checkpoint (milestone M7)");
+        Console.WriteLine("  sample      Generate text from a saved checkpoint                  (milestone M8)");
         Console.WriteLine();
         Console.WriteLine("inspect options (defaults are the reference configuration of docs/DESIGN.md §3.2):");
-        Console.WriteLine("  --vocab N        vocabulary size            (65)");
-        Console.WriteLine("  --context N      maximum context length     (128)");
-        Console.WriteLine("  --d-model N      embedding width           (128)");
-        Console.WriteLine("  --layers N       Transformer blocks        (4)");
-        Console.WriteLine("  --heads N        attention heads per block  (4)");
-        Console.WriteLine("  --d-ff N         MLP hidden width          (4 × d-model)");
+        Console.WriteLine("  --vocab N        vocabulary size            (65)      --layers N    Transformer blocks      (4)");
+        Console.WriteLine("  --context N      maximum context length     (128)     --heads N     attention heads/block   (4)");
+        Console.WriteLine("  --d-model N      embedding width           (128)     --d-ff N      MLP hidden width        (4 × d-model)");
+        Console.WriteLine();
+        Console.WriteLine("train options:");
+        Console.WriteLine("  --data PATH      text corpus (data/tiny-shakespeare.txt)       --lr F         peak learning rate      (3e-3)");
+        Console.WriteLine("  --steps N        optimisation steps (1000)                        --warmup N     warm-up steps           (100)");
+        Console.WriteLine("  --batch N        windows per batch (16)                             --weight-decay F  AdamW decay λ     (0.1)");
+        Console.WriteLine("  --reference       the ≈0.8M-parameter reference configuration     --seed N       random seed             (1)");
+        Console.WriteLine("                   (default: the ≈80k 'small' configuration)       --log-every N log line every N steps  (50)");
+        Console.WriteLine("  --context N --d-model N --layers N --heads N --d-ff N   architecture overrides  --val-every N  validation every N steps (200)");
+        Console.WriteLine("  --out PATH        checkpoint to write (littlelm.lm)");
         Console.WriteLine();
         Console.WriteLine("Options:");
         Console.WriteLine("  --version   Print version information");

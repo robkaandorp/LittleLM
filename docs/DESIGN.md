@@ -3,7 +3,7 @@
 > A step-by-step reconstruction of a GPT-style language model in C# / .NET 11, for education.
 > This document is the source of truth for *why* and *how* we build what we build. It is updated at every milestone.
 
-**Status:** M6 complete. **Next:** M7 — training a GPT. **Last updated:** milestone 6.
+**Status:** M7 complete. **Next:** M8 — Generation. **Last updated:** milestone 7.
 
 ---
 
@@ -225,7 +225,7 @@ small corpus.
 | `n_layers` | 4 | Number of Transformer blocks. |
 | `n_heads` | 4 | Attention heads per block; `d_head = d_model / n_heads = 32`. |
 | `d_ff` (MLP hidden width) | 512 | `4 × d_model`, the conventional ratio. |
-| `dropout` | 0.0 | Off for clarity. We discuss it in M7 as a regulariser. |
+| `dropout` | 0.0 | Off (D-008, revisited in D-036): no overfitting was visible at this scale, so it stays off. |
 | Precision | `float` (32-bit) | See D-002. |
 | **Total parameters** | **826,433** | 198,272 per block × 4 + token embeddings (8,320) + positions (16,384) + final norm (256) + logits head (8,385); see §3.3. |
 
@@ -239,7 +239,20 @@ Keeping this arithmetic in mind is useful: it is the first thing to check when a
 runs out of memory, and it is a test for our own layer implementations: `GptTests.ReferenceConfigurationHasTheHandComputedParameterCount`
 builds the model and finds exactly this number, and `GptConfig.ExpectedParameterCount()` states the same arithmetic as a formula.
 Two observations the exact numbers make: **64 % of the parameters are in the MLPs**, the part that is "just" a dense
-network (§2.3), against 32 % in attention; and the model is small enough that the whole thing fits in a megabyte of floats.
+network (§2.3), against 32 % in attention; and the model is small enough that all of it fits in 3.3 MB of floats.
+
+**The configuration M7 actually trains first.** With plain loops a training step on the reference configuration costs about
+2.2 s (the M6 experiment), so a few thousand steps take over an hour before M9 speeds the kernels up. M7 therefore adds
+`GptConfig.Small`: context 64, `d_model` 64, 2 layers, 4 heads, `d_ff` 128 — **79,553 parameters**, about a tenth —
+and the `train` command defaults to it (D-033; `--reference` selects the table above, with the same training settings).
+
+| Training setting | Value | Why (decision) |
+|-------------------|-------|----------------|
+| Optimiser | AdamW: β₁ 0.9, β₂ 0.95, ε 1e-8, weight decay 0.1 | Adam's step is about `lr` per parameter whatever the gradient's scale; decay only on matrices and embeddings (D-031) |
+| Learning rate | peak 3e-3, 100 warm-up steps, then cosine decay to a tenth | Small random models need gentle first steps; the decay settles the last ones (D-032) |
+| Batch | 16 random windows of `context + 1` characters (1,024 positions) | Every position of a window is a prediction (D-034) |
+| Data | first 90 % of Tiny Shakespeare trained on (1,003,854 tokens), last 10 % only measured (111,540) | A held-out loss is the only honest signal of learning (D-034) |
+| Steps | 1,000 by default; 200 reach a held-out loss of 2.44, 600 reach 2.20 | Below the bigram count model (2.48) at about step 160 |
 
 ---
 
@@ -262,6 +275,21 @@ The model is a function `f(tokens; θ)` with parameters `θ` (all the weights an
 
 That is all "learning" is: adjusting connection weights by following gradients. No rules are written by hand; the
 structure is fixed, and the weights are found by optimisation.
+
+**As built in M7**, each step is one method call, in this order: `DataLoader.NextBatch()` (step 1: 16 random
+windows of `context + 1` characters, as `(inputs, targets)`), `Gpt.LossOn(batch)` (steps 2–3: the logits at
+every position and their mean cross-entropy against the targets), `loss.Backward()` (step 4, the engine of M2),
+then `AdamW.Step()` after the schedule has set the learning rate (steps 5–6). `Trainer.Step` chains them and
+throws on a non-finite loss; `Trainer.Fit` repeats them, logging the training loss and, every so often, the
+loss on held-out text. Two things in that loop are not in the six steps above and matter as much:
+
+- **The batch is random windows, not a stream.** Each step sees 16 windows drawn at random from the training text,
+  so every parameter is updated from a different slice of the corpus each time; one pass over a million characters
+  is about a thousand steps.
+- **Validation loss, not training loss, is the measure.** The last 10 % of the corpus is never trained on. The loss
+  on that text says whether the model learned the *language* or memorised the *training text*; the training loss
+  cannot tell the difference. The two are compared against two count-based baselines (`Baselines.UnigramLoss`,
+  `Baselines.BigramLoss`) so that "the loss fell" can be read as "the model now knows more than a letter count".
 
 ### 4.2 Generation — the loop around the network
 
@@ -438,21 +466,76 @@ acceptance criteria are met and this document is updated.
     estimated every text's box found several overlapping labels in the first drafts — the diagrams were
     never "seen" by their author while being written, so they were checked by arithmetic instead.
 
-### M6 — Transformer block and model
+### M6 — Transformer block and model ✅
 - **Concept:** residual connections, layer normalisation, stacking, the output head.
 - **Deliverables:** `LayerNorm`, `TransformerBlock` (pre-norm: `x + Attn(LN(x))`, then `x + Mlp(LN(x))`),
   `Gpt` model class assembling embeddings → blocks → final norm → logits head; a `ParameterCount` utility.
 - **Acceptance:** `ParameterCount` matches the hand computation of §3.3; the model runs forward on a batch and
   produces logits of shape `[batch, context, vocab]`; gradient flows to every parameter (no `NaN`, no zero grads);
   a tiny 1-layer model overfits a single sentence.
+- **Outcome (done):** 227 tests green (+20), build clean. Files: `Layers/LayerNorm.cs` (a layer with a learned
+  scale γ and shift β per feature), `Layers/TransformerBlock.cs` (pre-norm), `Model/GptConfig.cs` (the numbers of
+  §3.2 as a record, `ExpectedParameterCount()` as the arithmetic of §3.3), `Model/Gpt.cs` (the assembly and
+  `Describe()`), CLI `inspect`. Experiment: `experiments/gpt.cs`. Tests: `GptTests`. Pictures:
+  [`diagrams/transformer-block.svg`](diagrams/transformer-block.svg) and
+  [`diagrams/gpt-model.svg`](diagrams/gpt-model.svg).
+  - **The built model has exactly 826,433 parameters**, and the formula, the hand arithmetic and the model agree
+    (`ReferenceConfigurationHasTheHandComputedParameterCount`, `ParameterFormulaMatchesAModelBuiltByHand`).
+  - **A fresh stack is almost the identity.** With GPT-2's initialisation (D-029) four blocks change less than a
+    quarter of the residual stream's energy; with the two residual projections zeroed a block *is* its shortcut
+    (`BlockWithSilentSubLayersIsTheIdentity`). That is why depth is cheap: three blocks overfit "O Romeo, Romeo!
+    wherefore art thou Romeo?" as fast as one (`AThreeLayerModelTrainsJustAsEasily`).
+  - **The whole model's gradient was checked numerically, every parameter**: 237 scalars of a one-block model against
+    central differences (`WholeModelGradientCheck`) — the first check that composes embeddings, attention, both norms,
+    the MLP and the head. It needed a tolerance of 4e-3 instead of 2e-3 (D-030): the default step `h = 1e-2` is half
+    the size of the model's 0.02-scale weights, and the truncation error that causes grows with depth.
+  - **An untrained model scores ln(vocab)** — every logit within a few tenths of zero — and a one-block model
+    overfits a 41-character sentence to a loss below 0.05 in 300 steps of plain SGD, after which its greedy
+    prediction is the sentence shifted by one token.
 
-### M7 — Training a GPT
+### M7 — Training a GPT ✅
 - **Concept:** next-token cross-entropy over a batch, mini-batches sampled from the corpus, AdamW, learning-rate warmup and decay, train/validation split.
 - **Deliverables:** `DataLoader` producing `(inputs, targets)` batches, `Trainer` with step logging, `AdamW`,
   cosine/linear LR schedule, checkpoint save/load.
 - **Acceptance:** **overfit a single batch** to near-zero loss (the standard sanity test); then train on Tiny
   Shakespeare for ~2–5k steps and reach a validation loss clearly below the unigram baseline; loss curves are
   logged; sampling produces Shakespeare-like gibberish.
+- **Outcome (done):** 254 tests green (+27), build clean. Files: `Training/Optimizer.cs` (`Sgd`, `AdamW`),
+  `Training/LRSchedule.cs` (`WarmupCosine`, `WarmupLinear`, `Constant`), `Training/DataLoader.cs` (`Batch`,
+  `DataLoader`, `Baselines`), `Training/Trainer.cs` (`Trainer`, `TrainLog`), `Training/Checkpoint.cs`,
+  `Gpt.LossOn(Batch)`, `GptConfig.Small`, CLI `train`. Experiment: `experiments/train.cs`. Tests: `TrainerTests`.
+  Picture: [`diagrams/training-loop.svg`](diagrams/training-loop.svg). Measured on the small configuration
+  (79,553 parameters, batch 16 × 64, seed 1) unless stated:
+  - **Both sanity tests pass.** One batch of 4 windows × 32 characters goes from loss 4.17 to 0.0038 in 100 steps
+    (`OverfitOneBatchDrivesTheLossToNearZero`; the test uses a one-block model and reaches 0.004 in 150). After
+    200 steps on the corpus the loss on held-out text is **2.44**, after 600 steps **2.20**, against **3.347** for
+    the unigram count and **2.482** for the bigram count (111,540 held-out tokens). The bigram count is passed at
+    about step 160. A step takes 0.54 s in a Debug build and 0.2 s in Release — about 1,900 or 5,200 characters per second, forward, backward and update.
+  - **No overfitting yet.** After 600 steps the loss is 2.17 on training text and 2.21 on held-out text: with
+    79,553 parameters and a million characters the model is still learning the language rather than the text.
+    Dropout therefore stays off (D-036).
+  - **What it says.** Greedy decoding after 200 steps is `The the the the …`: the most likely continuation of
+    "The" is " the", and greedy never leaves the most likely path. Drawing each character from the model's
+    distribution instead gives `Mint cof o etorster, thin or laroureshafacit han t thifere ar wand d to'd,` —
+    English-looking, meaningless: the "Shakespeare-like gibberish" the milestone asked for, reached by sampling
+    rather than by arg-max. (The experiment samples with a ten-line preview; the real `Sampler` is M8.)
+  - **AdamW against plain SGD, same 150 steps** (one block, width 32, context 32, held-out loss): SGD at lr 0.01
+    3.46, lr 0.1 2.77, lr 1.0 2.84, lr 10 diverges (an infinite loss at step 22 — `Trainer` throws); AdamW at
+    3e-3 2.61. One learning rate for every parameter against a search for one.
+  - **Hand arithmetic went wrong five times in the new tests, the code none** — the opposite of M5's mask:
+    a gradient that accumulated because the test forgot `ZeroGrad` (0.8042 instead of 0.8, the exact mistake
+    recorded in M5); the schedule floor, which is reached at step `total`, not `total − 1`; a bias, which is
+    rank 1 and therefore not decayed; a checkpoint header of 40 bytes written as 16; and 62 validation windows
+    of 8 targets (496), written as 499. Each was found by the assertion and fixed in the test.
+  - **Two defects the hand tests did find.** `DataLoader` accepted a corpus too short for one training window and
+    one validation window (it now says so at construction), and the logged throughput was a cumulative average that
+    fell on every log line — the stopwatch was never reset, and validation time was counted as training time.
+    Both were noticed by *reading the numbers*, which is now a rule in §6.6.
+  - **Checkpoint.** The model is saved as its configuration and raw little-endian floats: 40 bytes of header, then
+    4 bytes per parameter and 4 per tensor — 318 KB for the small model, 3.3 MB for the reference one. Round-trip
+    is exact (`CheckpointRoundTripsEveryParameterAndThePrediction`).
+  - **Picture.** [`diagrams/training-loop.svg`](diagrams/training-loop.svg) shows the six parts of one step around
+    the data they come from, with the warm-up/cosine curve drawn from the schedule's own formula.
 
 ### M8 — Generation
 - **Concept:** sampling from a distribution; controlling randomness; the autoregressive loop.
@@ -488,12 +571,14 @@ src/LittleLM.Core/                # the library: everything educational
   Layers/       ILayer.cs, Init.cs, Linear.cs, Mlp.cs, Embedding.cs, Attention.cs, LayerNorm.cs, TransformerBlock.cs
   Text/         Tokenizer.cs (as built; Sampler.cs arrives with M8)
   Model/        Gpt.cs, GptConfig.cs                 (as built)
-  Training/     (as built so far: Losses.cs, Optimizer.cs, Train.cs; Trainer.cs, DataLoader.cs, Checkpoint.cs, AdamW arrive with M7)
+  Training/     Losses.cs, Train.cs, Optimizer.cs (Sgd, AdamW), LRSchedule.cs, DataLoader.cs (Batch, Baselines),
+                 Trainer.cs, Checkpoint.cs   (as built)
   (Tensor.cs, TensorMath.cs, Format.cs, VectorMath.cs sit at the root of the project)
-src/LittleLM.Cli/                 # train / sample / inspect commands
+src/LittleLM.Cli/                 # inspect (M6), train (M7), sample (M8)
 tests/LittleLM.Tests/             # xUnit v3; one test class per component, plus GradCheckTests
 experiments/                      # single-file apps: dotnet run experiments/xxx.cs
 docs/DESIGN.md
+  docs/diagrams/  explainer SVGs, one per concept (listed in the README)
 data/                             # corpora (Tiny Shakespeare)
 ```
 
@@ -618,7 +703,12 @@ composition of the ones above.
   input. A bias that was never added, or a projection the gradient never reaches, shows up here and nowhere else.
 - **Behavioural tests**: "XOR cannot be learned without a non-linearity", "attention with a causal mask cannot see
   the future", "no positional embedding ⇒ order invariance" — tests that encode the *concepts* of §2.
-- **End-to-end smoke tests**: overfit one batch; train for 20 steps and assert the loss went down.
+- **End-to-end smoke tests**: overfit one batch; train for 200 steps and assert the loss on *held-out* text fell
+  below a count-based baseline (`TrainerTests`), on a deterministic synthetic corpus so the test needs no download.
+- **Read the printed numbers, not only the assertions.** Five hand computations in M7's tests were wrong before they were
+  right (the code was right each time) and two real defects — a data loader that
+  accepted a corpus too short for a window, and a throughput that fell on every log line — were found by looking
+  at a log, not by a test. A number that drifts in a direction it should not is a bug until explained.
 
 ### 6.7 C# 15 / .NET 11 features we will use (and why)
 
@@ -652,7 +742,7 @@ Short, dated decisions with their rationale. Changed decisions are recorded, not
 | D-005 | `Vector<float>` from the base library for SIMD; no `TensorPrimitives` dependency | `TensorPrimitives` is only in a NuGet package; `Vector<T>` is in-box and sufficient | `System.Numerics.Tensors` 11.0.0 package (also changed shape alignment semantics in .NET 11) |
 | D-006 | xUnit v3 + numerical gradient checks | Standard, fast, good .NET 11 template support | NUnit, MSTest |
 | D-007 | Character-level tokenisation, Tiny Shakespeare corpus | Smallest vocabulary (65), trivial tokenizer, trains in minutes | BPE (more realistic, but a distraction until M10) |
-| D-008 | Dropout = 0 for the first training runs | Clarity: one fewer moving part while debugging | 0.1 as in GPT-2 — introduced in M7 as a discussion topic |
+| D-008 | Dropout = 0 for the first training runs | Clarity: one fewer moving part while debugging | 0.1 as in GPT-2 — discussed in M7, not adopted (D-036) |
 | D-009 | `.slnx` solution format | Default of the .NET 11 SDK; readable XML; supported by Visual Studio 2026 | Classic `.sln` (`dotnet new sln --format sln`) — only if an older tool needs it |
 | D-010 | Warnings as errors (`Directory.Build.props`) | Educational code should be exemplary; analyzers caught a real bug on day one (CA2014) | Default (warnings ignored) — too easy to let rot in |
 | D-011 | One tiny real primitive in Core at M0 (`VectorMath.Dot`) instead of an empty library | The test project needs a real anchor; the dot product is the primitive everything else builds on | A placeholder type — would be deleted anyway |
@@ -675,6 +765,13 @@ Short, dated decisions with their rationale. Changed decisions are recorded, not
 | D-028 | `GradientCheck.Check(ILayer, x)` checks every *parameter* of a layer, in addition to its inputs | Verifies the wiring (every bias added, every projection reached) rather than only the derivative rules | Checking inputs only, as in M2–M4 |
 | D-029 | The model uses GPT-2's initialisation: `Normal(0, 0.02)` everywhere, residual projections scaled by `1/√(2·n_layers)`; layer norms start at scale 1, shift 0 | A deep stack must start close to the identity; scaled-down residual writes keep the stream's variance from growing with depth. Standalone layers keep Xavier/Kaiming defaults (D-020): they have no layer norm in front of them | Xavier/Kaiming everywhere — tuned for tanh/ReLU without normalisation; "small random numbers" |
 | D-030 | The gradient-check tolerance can be raised per call, with the reason written at the call site | The default `h = 1e-2` assumes parameters of order 1; the model's 0.02-scale weights make it a 50 % perturbation, and the truncation error grows with composition depth. One scalar in 237 exceeded 2e-3 by 20 % — a wrong derivative is off by far more | Smaller `h` everywhere (float32 rounding error grows as ε/h); raising the default tolerance |
+| D-031 | AdamW is the optimiser for the model: β₁ 0.9, β₂ 0.95, ε 1e-8, weight decay 0.1 applied only to tensors of rank ≥ 2 | Adam's step is roughly `lr` per parameter whatever the gradient's scale, so embeddings, matrices, biases and layer norms train at one rate (measured: SGD's best learning rate is 2.77 held-out after 150 steps, AdamW's 2.61; a larger SGD rate diverges). β₂ = 0.95 is the GPT convention: a shorter memory of the squared gradient is more stable on a changing loss landscape. Decoupled decay (Loshchilov & Hutter) does not go through Adam's normalisation, so the regularisation does not depend on the gradient's history; biases and layer norms are not decayed (GPT-2, nanoGPT) | Plain SGD (M3) — kept for the experiments; L2 regularisation inside Adam; decaying every tensor |
+| D-032 | Learning-rate schedule: linear warm-up over 100 steps to a peak of 3e-3, then cosine decay to a tenth of the peak; the first step uses `peak/100`, never 0 | At step 0 the model is random and Adam's moment estimates are empty; warm-up fills them before the full rate arrives, and decay lets the last steps settle instead of oscillating. Measured, not tuned: with 3e-3 the loss falls smoothly; the trainer throws on an infinite loss at the first step where the rate is too high. nanoGPT's schedule, with a floor so that the last steps still move | A constant rate (what M3–M6 used); decay to exactly 0 (the final steps would then change nothing) |
+| D-033 | `GptConfig.Small` — context 64, d_model 64, 2 layers, 4 heads, d_ff 128, 79,553 parameters — is the default of `train` until M9 | A step on the reference configuration costs ≈ 2.2 s with plain loops, so the acceptance run of ~2–5k steps would take hours before optimisation; the small model reaches the same conclusions in a tenth of the time (0.54 s per step of 1,024 positions in a Debug build, 0.2 s in Release). `--reference` selects §3.2's table | Training the reference model as first planned; making the kernels faster first (that is M9's job, and it needs a baseline to measure against) |
+| D-034 | Batches are random windows of `context + 1` tokens drawn with replacement from the *training* text; targets are the window shifted by one; the held-out loss is measured on a fixed tiling of the validation text, weighted by positions | Every position of a window is a prediction, so one 65-token window is 64 training examples; random windows decorrelate successive steps. The split is the first 90 % / last 10 % of the corpus, not a random shuffle: a shuffled split would let the model train on the text right next to what it is measured on. A fixed validation set makes successive losses comparable; position weighting makes the last, smaller batch count correctly | Sequential (epoch) batches — one pass is 1,000 steps and the last windows of an epoch are always the last seen; a random 90/10 split of windows |
+| D-035 | A checkpoint is the configuration (7 int32/float32) followed by every parameter as raw little-endian float32, behind a 4-byte magic and a version; no optimiser state, no tokeniser | 4 bytes per number and nothing else: a 318 KB file that any reader of little-endian floats can load, including a script importing a checkpoint from another framework (M10). The tokeniser is rebuilt from the corpus deterministically, so it does not need storing. Optimiser state is deliberately left out: resuming a run mid-schedule is not a goal | JSON; a `.bin`-per-tensor layout; storing Adam's moments (triples the file for a feature nobody needs yet) |
+| D-036 | Dropout stays at 0 (D-008 revisited): it was discussed in M7 and not implemented | Dropout is a regulariser, and the signal for it is a training loss that keeps falling while the held-out loss rises. After 600 steps the small model is at 2.17 on training text and 2.21 on held-out text — no gap to close. The rule is kept: when the gap appears (a larger model, more steps), dropout is added with a measurement before and after | 0.1 as in GPT-2 — "because GPT-2 does it", without a symptom to treat |
+| D-037 | The training loop fails loudly: `Trainer.Step` throws with the step number on a non-finite loss; `Optimizer.Step` throws on a parameter without a gradient; `Trainer` refuses an optimiser that does not hold exactly the model's parameters | A NaN loss logged for a thousand steps looks like a learning-rate problem and wastes an hour; an unused parameter or a missing `ZeroGrad` is a wiring bug, not noise. The checks cost nothing per step, and both failure modes appeared during M7: an infinite loss at lr 10, and a test whose gradient accumulated because it forgot `ZeroGrad` | Logging `NaN` and continuing; skipping parameters without a gradient silently |
 
 ---
 
@@ -683,11 +780,15 @@ Short, dated decisions with their rationale. Changed decisions are recorded, not
 | Term | Meaning |
 |------|---------|
 | **Activation** | A non-linear function applied to a neuron's weighted sum (ReLU, GELU). |
+| **AdamW** | Adam (a step from running averages of the gradient and its square) with decoupled weight decay; the optimiser GPT-2 and nanoGPT train with (M7). |
 | **Autograd** | Automatic differentiation; here: a recorded computation graph walked backwards to compute gradients. |
 | **Autoregressive** | Generating one token at a time, each step conditioned on everything generated so far. |
 | **Backpropagation** | The chain rule applied in reverse order through the computation graph to obtain gradients. |
 | **Bias** | A per-neuron learned offset added to the weighted sum. |
+| **Batch** | The examples one optimiser step is taken on: here 16 random windows of `context + 1` characters, each contributing `context` predictions. |
+| **Baseline** | A cheap reference a trained model must beat: here the loss of predicting a character from its overall frequency (unigram) or from its predecessor (bigram). |
 | **Causal mask** | Attention mask that forbids looking at future positions. |
+| **Checkpoint** | A saved model: its configuration and every parameter as raw floats (`Checkpoint.Save` / `Load`). |
 | **Context length** | Maximum number of tokens the model can attend over. |
 | **Cross-entropy** | Loss = mean negative log-probability assigned to the correct next token. |
 | **d_head** | Width of one attention head: `d_model / n_heads`. Scores are divided by `√d_head`. |
@@ -699,12 +800,16 @@ Short, dated decisions with their rationale. Changed decisions are recorded, not
 | **Value** | What a position passes on if it is attended to; the output is the attention-weighted average of values. |
 | **Gradient** | The derivative of the loss with respect to a parameter; the direction to move against. |
 | **Layer norm** | Per-position normalisation that keeps activations in a healthy range. |
+| **Learning-rate schedule** | The learning rate per step: a linear warm-up, then a decay to a fraction of the peak (`LRSchedule`). |
 | **Logit** | Unnormalised score for a vocabulary entry, before softmax. |
 | **Logits head** | The final linear layer (`d_model → vocab`) that produces the logits; also called the output head. |
+| **Held-out text (validation split)** | The part of the corpus that is never trained on; its loss is the honest measure of learning. |
+| **Overfitting** | Learning the training text instead of the language: the training loss keeps falling while the loss on held-out text rises or stops falling. |
 | **Pre-norm** | Block layout that applies layer norm to a sub-layer's *input* (`x + SubLayer(LN(x))`); the residual stream itself stays unnormalised. |
 | **Residual stream** | The vector at each position that flows unchanged through all the blocks, to which every sub-layer adds a correction. |
 | **Loss** | A single number measuring how wrong the model is; lower is better. |
 | **Parameter** | A learned weight or bias. "800k parameters" counts these, not attention weights. |
+| **Perplexity** | `e^loss`: how many equally likely symbols the model is as uncertain between. A loss of 4.17 is 65 symbols, 2.44 is 11.5. |
 | **Residual connection** | `x + SubLayer(x)`: a shortcut around a sub-layer that makes deep stacks trainable. |
 | **Softmax** | Turns logits into a probability distribution that sums to 1. |
 | **Scaled dot-product attention** | `softmax(q·kᵀ/√d)·v`: the attention formula. |
@@ -714,6 +819,8 @@ Short, dated decisions with their rationale. Changed decisions are recorded, not
 | **Top-k / nucleus** | Sampling filters that keep only the k most probable / the smallest set summing to p tokens. |
 | **Weight (parameter)** | A learned multiplier on a connection between neurons. |
 | **Weight (attention)** | A data-dependent number from the attention softmax; not learned. |
+| **Warm-up** | The first steps of training at a fraction of the peak learning rate, while the optimiser's averages fill. |
+| **Weight decay** | Pulling every weight towards zero by a fraction of the learning rate each step (`θ ← θ − lr·λ·θ`); in AdamW only for matrices and embeddings. |
 
 ---
 
@@ -724,7 +831,7 @@ build up to and including M4 are 1943–2011 technology; the parts that make thi
 1990s neural network arrive with M5–M7, in 2014–2019. The 1990s idea was not wrong — six missing
 ingredients (a non-saturating activation, sane initialisation, normalisation, residual connections,
 a better optimiser, and later attention) plus data and compute are what turned the same 1986 algorithm
-into ChatGPT. M5 is the first of them to land in the repository.
+into ChatGPT. M5 lands attention, M6 the block, M7 the optimiser and the schedule.
 
 ### 9.1 What is in the repository so far
 
@@ -745,16 +852,18 @@ into ChatGPT. M5 is the first of them to land in the repository.
 | **Multi-head self-attention**, the block's routing layer | M5 | Vaswani et al. 2017 | ❌ |
 | **Residual (skip) connections** `x + f(x)` around every sub-layer | M6 | Highway networks 2015; ResNet 2015 | ❌ |
 | **The Transformer block**: pre-norm attention + MLP with shortcuts; the decoder-only GPT stack | M6 | Vaswani et al. **2017**; pre-norm 2019 | ❌ |
+| **AdamW** (Adam with decoupled weight decay) — the optimiser that trains every GPT | M7 | Kingma & Ba 2014; Loshchilov & Hutter 2017 | ❌ plain SGD or momentum |
+| **Learning-rate warm-up and cosine decay** | M7 | Warm-up: Vaswani et al. 2017; cosine decay: Loshchilov & Hutter 2017 | ❌ a constant rate |
+| **Pretraining a decoder-only Transformer** on next-token prediction over a corpus, with a held-out split to see it learn | M7 | Radford et al. 2018 (GPT-1); held-out splits since the 1980s | ⚠️ the split yes, the model no |
 
 ### 9.2 What is still to come — and when it was invented
 
 | Concept | Milestone | Origin |
 |---------|-----------|--------|
-| Weight tying (if adopted) | M7 | Press & Wolf 2017; GPT-2 2019 |
-| AdamW optimiser; warmup + decay schedules | M7 | Kingma & Ba 2014; Loshchilov & Hutter 2017 |
-| Dropout | M7 | Srivastava et al. 2014 |
+| Weight tying — **not adopted** (the logits head stays a separate matrix; see the remarks on `Gpt`) | M7 | Press & Wolf 2017; GPT-2 2019 |
+| Dropout — **discussed, not implemented** (D-036) | M7, or when overfitting appears | Srivastava et al. 2014 |
 | Subword tokenisation (BPE) — a stretch goal; we stay character-level | M10 | Sennrich et al. 2016 |
-| Decoder-only GPT: pretrain on next-token prediction, then sample | M7–M8 | Radford et al. 2018–2019 |
+| **Sampling from a trained model**: greedy, temperature, top-k, nucleus | M8 | Holtzman et al. 2019 (nucleus); sampling since the 1990s |
 | KV cache for generation | M10 | ~2018 |
 | Not planned: RMSNorm, RoPE, SwiGLU, bf16 training, scaling laws, RLHF | — | 2019–2022 |
 
@@ -774,6 +883,12 @@ is what lets M5 add attention without re-deriving the whole network by hand.
 - Vaswani, A. et al. (2017). [*Attention Is All You Need*](https://arxiv.org/abs/1706.03762). NeurIPS 2017. — The Transformer. §3 is our blueprint.
 - Radford, A. et al. (2019). [*Language Models are Unsupervised Multitask Learners*](https://cdn.openai.com/better-language-models/language_models_are_unsupervised_multitask_learners.pdf). — GPT-2; the decoder-only architecture we copy.
 - Radford, A. et al. (2018). [*Improving Language Understanding by Generative Pre-Training*](https://cdn.openai.com/research-covers/language-unsupervised/language_understanding_paper.pdf). — GPT-1.
+
+**Optimisation and regularisation**
+
+- Kingma, D. & Ba, J. (2014). [*Adam: A Method for Stochastic Optimization*](https://arxiv.org/abs/1412.6980). — Adam's two moment estimates and its bias correction (D-031).
+- Loshchilov, I. & Hutter, F. (2019). [*Decoupled Weight Decay Regularization*](https://arxiv.org/abs/1711.05101). ICLR 2019. — AdamW: weight decay outside the adaptive scaling (D-031); cosine decay schedules.
+- Srivastava, N. et al. (2014). [*Dropout: A Simple Way to Prevent Neural Networks from Overfitting*](https://jmlr.org/papers/v15/srivastava14a.html). — Discussed in D-036, deliberately not used yet.
 
 **Educational implementations** (the spirit of this project)
 

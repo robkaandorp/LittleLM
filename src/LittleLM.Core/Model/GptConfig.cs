@@ -16,6 +16,12 @@ public sealed record GptConfig(int VocabSize, int ContextLength, int DModel = 12
     /// <summary>The configuration the design document trains first: ≈ 0.8 M parameters on Tiny Shakespeare.</summary>
     public static GptConfig Reference(int vocabSize = 65) => new(VocabSize: vocabSize, ContextLength: 128, DModel: 128, NLayers: 4, NHeads: 4);
 
+    /// <summary>
+    /// A configuration about a tenth the size (≈ 80 k parameters) that learns the same lessons in a fraction of the
+    /// time — the default of the M7 trainer while the kernels are plain loops (M9 makes the reference one fast).
+    /// </summary>
+    public static GptConfig Small(int vocabSize = 65) => new(VocabSize: vocabSize, ContextLength: 64, DModel: 64, NLayers: 2, NHeads: 4, DFeedForward: 128);
+
     /// <summary>Hidden width of the MLP: <c>4 × DModel</c> unless given.</summary>
     public int FeedForward => DFeedForward ?? 4 * DModel;
 
