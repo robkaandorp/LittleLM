@@ -6,7 +6,8 @@
 //   1. the Tensor type in action — shapes, elementwise math, reductions, softmax;
 //   2. how the cost of a naive matrix multiplication grows with the size of the matrix.
 //      Doubling n means 8× the work (n³: each of n² outputs is a dot product of length n).
-//      This is the baseline number that milestone M9 will try to beat with SIMD.
+//      Milestone M9 keeps this loop as TensorMath.MatMulNaive so the speedup can be measured
+//      against it directly. It is no longer the default MatMul kernel.
 
 using System.Diagnostics;
 using LittleLM.Core;
@@ -49,13 +50,13 @@ foreach (var n in new[] { 64, 128, 256, 512, 1024 })
     var w = Tensor.Filled(0.02f, n, n);
 
     // Warm up once so JIT costs are not counted, then take the best of a few runs.
-    _ = TensorMath.MatMul(x, w);
+    _ = TensorMath.MatMulNaive(x, w);
 
     var best = double.MaxValue;
     for (var r = 0; r < repetitions; r++)
     {
         var sw = Stopwatch.StartNew();
-        _ = TensorMath.MatMul(x, w);
+        _ = TensorMath.MatMulNaive(x, w);
         sw.Stop();
         best = Math.Min(best, sw.Elapsed.TotalMilliseconds);
     }
@@ -66,4 +67,5 @@ foreach (var n in new[] { 64, 128, 256, 512, 1024 })
 
 Console.WriteLine();
 Console.WriteLine("Each step of n → 2n multiplies the time by roughly 8: the cubic wall that M9 has to push against.");
-Console.WriteLine($"(On this machine Vector<float>.Count = {System.Numerics.Vector<float>.Count}; SIMD is not used yet.)");
+Console.WriteLine($"(On this machine Vector<float>.Count = {System.Numerics.Vector<float>.Count}; this table deliberately uses the scalar M7 kernel.)");
+Console.WriteLine("Run experiments/performance.cs to compare it with the SIMD default.");

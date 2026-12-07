@@ -1,6 +1,32 @@
 namespace LittleLM.Core;
 
 /// <summary>
+/// Controls how <see cref="TensorMath.MatMul"/> executes.
+/// </summary>
+/// <param name="UseSimd">
+/// False selects the original scalar inner loops. The result is useful as the "naive version"
+/// in equivalence tests and before/after benchmarks.
+/// </param>
+/// <param name="MaxDegreeOfParallelism">
+/// 1 forces single-threaded execution; a negative value uses the number of logical processors.
+/// Values above 1 cap the worker count. The default is 1: M9 puts parallelism one level higher,
+/// over whole batch rows, because many small matmuls on a thread pool do not compose into a
+/// faster training step.
+/// </param>
+/// <param name="ParallelThreshold">
+/// Minimum number of multiply-accumulate operations before row-parallel execution is attempted.
+/// Small matrices are cheaper on one thread than on a thread pool.
+/// </param>
+public readonly record struct MatMulOptions(
+    bool UseSimd = true,
+    int MaxDegreeOfParallelism = 1,
+    long ParallelThreshold = long.MaxValue)
+{
+    /// <summary>The default M9 kernel: SIMD on, one thread. The trainer adds batch-level parallelism.</summary>
+    public static MatMulOptions Default => new();
+}
+
+/// <summary>
 /// Linear-algebra style tensor operations: matrix multiplication, transposition, bias addition
 /// and softmax. Unlike the elementwise operations on <see cref="Tensor"/> these change shape
 /// or combine elements across positions. Every differentiable operation here also defines
@@ -8,6 +34,67 @@ namespace LittleLM.Core;
 /// </summary>
 public static class TensorMath
 {
+    /// <summary>
+    /// Process-wide execution controls used by <see cref="MatMul(Tensor, Tensor)"/>. This exists
+    /// for reproducible before/after measurements (benchmarks, the M9 experiment): the model code
+    /// itself stays unchanged while the kernel choice changes.
+    /// </summary>
+    public static MatMulOptions ExecutionOptions { get; set; } = MatMulOptions.Default;
+
+    /// <summary>The M7 kernel: scalar i-k-j with raw array indexing, for before/after comparisons.</summary>
+    public static Tensor MatMulNaive(Tensor a, Tensor b)
+    {
+        if (b.Rank == 1 || a.Rank == 1)
+        {
+            // The fast paths for matrix·vector and vector·matrix were already in M7; this
+            // benchmark mode changes only the general matrix/batched case.
+            return MatMul(a, b, new MatMulOptions(UseSimd: false, MaxDegreeOfParallelism: 1));
+        }
+
+        Require(a.Cols == b.Rows, a, b);
+        var leadingA = Leading(a);
+        var leadingB = Leading(b);
+        if (leadingA.Length > 0 && leadingB.Length > 0 && !leadingA.AsSpan().SequenceEqual(leadingB))
+        {
+            throw new ShapeException(
+                $"Batch dimensions differ: {Format.Shape(a.Shape)} · {Format.Shape(b.Shape)}.");
+        }
+
+        var sharedA = leadingA.Length == 0;
+        var sharedB = leadingB.Length == 0;
+        var batchShape = leadingA.Length >= leadingB.Length ? leadingA : leadingB;
+        var m = a.Rows;
+        var k = a.Cols;
+        var n = b.Cols;
+        var batches = batchShape.Length == 0 ? 1 : batchShape.Aggregate(1, (p, d) => p * d);
+        var c = new Tensor(batchShape.Append(m).Append(n).ToArray());
+        var aData = a.Data;
+        var bData = b.Data;
+        var cData = c.Data;
+        for (var batch = 0; batch < batches; batch++)
+        {
+            var a0 = sharedA ? 0 : batch * m * k;
+            var b0 = sharedB ? 0 : batch * k * n;
+            var c0 = batch * m * n;
+            for (var i = 0; i < m; i++)
+            {
+                var aRow = a0 + i * k;
+                var cRow = c0 + i * n;
+                for (var kk = 0; kk < k; kk++)
+                {
+                    var alpha = aData[aRow + kk];
+                    var bRow = b0 + kk * n;
+                    for (var j = 0; j < n; j++)
+                    {
+                        cData[cRow + j] += alpha * bData[bRow + j];
+                    }
+                }
+            }
+        }
+
+        return c;
+    }
+
     /// <summary>
     /// Matrix multiplication — the operation behind every layer of a neural network.
     /// </summary>
@@ -27,10 +114,17 @@ public static class TensorMath
     /// </list>
     /// </para>
     /// <para>
-    /// The loops are deliberately plain. The one refinement is the loop order: instead of the
-    /// textbook <c>i, j, k</c>, we iterate <c>i, k, j</c> so that the innermost loop walks along
-    /// contiguous memory in both B and C. That single change is several times faster on real
-    /// hardware and costs nothing in clarity. M9 measures it properly.
+    /// The loop order is <c>i, k, j</c> rather than the textbook <c>i, j, k</c>, so that the
+    /// innermost loop walks along contiguous memory in both B and C. In the M9 kernel that
+    /// inner loop is a vectorised <c>C[j] += alpha · B[j]</c> (<see cref="VectorMath.AddScaled"/>),
+    /// and independent rows/batches are distributed over cores when there is enough work to
+    /// justify it (<see cref="MatMulOptions.ParallelThreshold"/>).
+    /// </para>
+    /// <para>
+    /// <b>Numerical compatibility.</b> SIMD changes accumulation order, and float32 addition is
+    /// not associative. Results agree with the scalar kernel within a small tolerance; they are
+    /// not required to be bit-identical. Set <see cref="MatMulOptions.UseSimd"/> to false to get
+    /// the original scalar path.
     /// </para>
     /// <para>
     /// <b>Backward pass.</b> Since <c>C = A·B</c>, the gradients are <c>∂L/∂A = ∂L/∂C · Bᵀ</c> and
@@ -38,18 +132,21 @@ public static class TensorMath
     /// batches' contributions.
     /// </para>
     /// </remarks>
-    public static Tensor MatMul(Tensor a, Tensor b)
+    public static Tensor MatMul(Tensor a, Tensor b) => MatMul(a, b, ExecutionOptions);
+
+    /// <summary>Matrix multiplication with explicit kernel and parallelism controls (M9).</summary>
+    public static Tensor MatMul(Tensor a, Tensor b, MatMulOptions options)
     {
         if (a.Rank == 1 && b.Rank == 1)
         {
             throw new ShapeException("MatMul of two vectors is a dot product; use TensorMath.Dot instead.");
         }
 
-        var result = MatMulForward(a, b);
+        var result = MatMulForward(a, b, options);
         return Tensor.Track(result, [a, b], static (self, x, y) => MatMulBackward(self.Grad!, x, y));
     }
 
-    private static Tensor MatMulForward(Tensor a, Tensor b)
+    private static Tensor MatMulForward(Tensor a, Tensor b, MatMulOptions options)
     {
         if (b.Rank == 1)
         {
@@ -62,6 +159,7 @@ public static class TensorMath
             var batchCount = a.Length / (m * k);
             var aSpan = a.Data.AsSpan();
             var bSpan = b.Data.AsSpan();
+            var dot = options.UseSimd ? (Func<ReadOnlySpan<float>, ReadOnlySpan<float>, float>)VectorMath.Dot : VectorMath.ScalarDot;
             for (var batch = 0; batch < batchCount; batch++)
             {
                 var aOffset = batch * m * k;
@@ -69,7 +167,7 @@ public static class TensorMath
                 for (var i = 0; i < m; i++)
                 {
                     var row = aSpan.Slice(aOffset + i * k, k);
-                    result.Data[cOffset + i] = VectorMath.Dot(row, bSpan);
+                    result.Data[cOffset + i] = dot(row, bSpan);
                 }
             }
 
@@ -128,28 +226,55 @@ public static class TensorMath
         var aData = a.Data;
         var bData = b.Data;
         var cData = c.Data;
-        for (var batch = 0; batch < batchCountAll; batch++)
+        var work = batchCountAll * (long)mm * kk2 * nn;
+        var degree = options.MaxDegreeOfParallelism < 0 ? Environment.ProcessorCount : options.MaxDegreeOfParallelism;
+        var rowCount = batchCountAll * mm;
+        var parallel = degree > 1 && rowCount > 1 && work >= options.ParallelThreshold;
+
+        if (parallel)
         {
-            var a0 = sharedA ? 0 : batch * mm * kk2;
-            var b0 = sharedB ? 0 : batch * kk2 * nn;
-            var c0 = batch * mm * nn;
-            for (var i = 0; i < mm; i++)
+            // One row of C per work item: rows never write to the same output cells, so this is
+            // safe without locks. Each item still walks its row of A and all of B.
+            Parallel.For(0, rowCount, new ParallelOptions { MaxDegreeOfParallelism = degree }, row =>
+                ComputeRow(row, mm, nn, kk2, sharedA, sharedB, aData, bData, cData, options.UseSimd));
+        }
+        else
+        {
+            for (var row = 0; row < rowCount; row++)
             {
-                var aRow = a0 + i * kk2;
-                var cRow = c0 + i * nn;
-                for (var k = 0; k < kk2; k++)
-                {
-                    var alpha = aData[aRow + k];
-                    var bRow = b0 + k * nn;
-                    for (var j = 0; j < nn; j++)
-                    {
-                        cData[cRow + j] += alpha * bData[bRow + j];
-                    }
-                }
+                ComputeRow(row, mm, nn, kk2, sharedA, sharedB, aData, bData, cData, options.UseSimd);
             }
         }
 
         return c;
+    }
+
+    /// <summary>Computes one contiguous row of the output matrix. <paramref name="row"/> is flattened over batches and i.</summary>
+    private static void ComputeRow(
+        int row, int mm, int nn, int kk, bool sharedA, bool sharedB,
+        float[] aData, float[] bData, float[] cData, bool useSimd)
+    {
+        var batch = row / mm;
+        var i = row - batch * mm;
+        var a0 = sharedA ? 0 : batch * mm * kk;
+        var b0 = sharedB ? 0 : batch * kk * nn;
+        var c0 = batch * mm * nn;
+        var aRow = a0 + i * kk;
+        var cRow = c0 + i * nn;
+        var cSpan = cData.AsSpan(cRow, nn);
+        for (var k = 0; k < kk; k++)
+        {
+            var alpha = aData[aRow + k];
+            var bSpan = bData.AsSpan(b0 + k * nn, nn);
+            if (useSimd)
+            {
+                VectorMath.AddScaled(cSpan, bSpan, alpha);
+            }
+            else
+            {
+                VectorMath.ScalarAddScaled(cSpan, bSpan, alpha);
+            }
+        }
     }
 
     /// <summary>

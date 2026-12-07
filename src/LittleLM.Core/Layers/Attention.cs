@@ -1,6 +1,67 @@
 namespace LittleLM.Core;
 
 /// <summary>
+/// Direct head split/merge kernels. They perform exactly the [B,T,H,d] ↔ [B,H,T,d] permutation
+/// that attention needs, but with contiguous block copies instead of a general transpose.
+/// </summary>
+internal static class HeadLayout
+{
+    /// <summary>[B, T, H, d] → [B, H, T, d], one T×d block copied per (B, H).</summary>
+    internal static Tensor SplitHeads(Tensor x)
+    {
+        var b = x.Shape[0];
+        var t = x.Shape[1];
+        var h = x.Shape[2];
+        var d = x.Shape[3];
+        var result = new Tensor(b, h, t, d);
+        for (var batch = 0; batch < b; batch++)
+        {
+            for (var head = 0; head < h; head++)
+            {
+                for (var position = 0; position < t; position++)
+                {
+                    var source = ((batch * t + position) * h + head) * d;
+                    var destination = ((batch * h + head) * t + position) * d;
+                    VectorMath.Copy(x.Data, source, result.Data, destination, d);
+                }
+            }
+        }
+
+        return Tensor.Track(result, [x], static (self, xx) =>
+            xx.AddGrad(MergeHeads(self.Grad!).Reshape(xx.Shape.ToArray())));
+    }
+
+    /// <summary>
+    /// [B, H, T, d] → [B, T, H·d], the inverse permutation with the head and feature axes
+    /// flattened — exactly the tensor the output projection consumes.
+    /// </summary>
+    internal static Tensor MergeHeads(Tensor x)
+    {
+        var b = x.Shape[0];
+        var h = x.Shape[1];
+        var t = x.Shape[2];
+        var d = x.Shape[3];
+        var result = new Tensor(b, t, h * d);
+        for (var batch = 0; batch < b; batch++)
+        {
+            for (var position = 0; position < t; position++)
+            {
+                for (var head = 0; head < h; head++)
+                {
+                    var source = ((batch * h + head) * t + position) * d;
+                    var destination = (batch * t + position) * h * d + head * d;
+                    VectorMath.Copy(x.Data, source, result.Data, destination, d);
+                }
+            }
+        }
+
+        var splitShape = new[] { b, t, h, d };
+        return Tensor.Track(result, [x], (self, xx) =>
+            xx.AddGrad(SplitHeads(self.Grad!.Reshape(splitShape))));
+    }
+}
+
+/// <summary>
 /// What an attention computation produced: the output vectors, and the attention weights that
 /// produced them (shape <c>[…, queries, keys]</c>, every row summing to 1). The weights are the
 /// same tensor that was multiplied by the values — returning them costs nothing extra, and they
@@ -215,16 +276,18 @@ public sealed class MultiHeadAttention : ILayer
         var v = ValueProjection.Forward(x);
 
         // Split the width into heads and move the head axis next to the batch axis, so that each
-        // (batch, head) pair is one independent attention over a [T, d_head] block.
-        var q4 = TensorMath.Transpose(q.Reshape(batch, context, Heads, HeadDim), 1, 2);   // [B, H, T, d_head]
-        var k4 = TensorMath.Transpose(k.Reshape(batch, context, Heads, HeadDim), 1, 2);
-        var v4 = TensorMath.Transpose(v.Reshape(batch, context, Heads, HeadDim), 1, 2);
+        // (batch, head) pair is one independent attention over a [T, d_head] block. These two
+        // rearrangements are direct block copies: the general axis-swap loop's divide-per-element
+        // index arithmetic is the expensive way to do exactly this.
+        var q4 = HeadLayout.SplitHeads(q.Reshape(batch, context, Heads, HeadDim));   // [B, H, T, d_head]
+        var k4 = HeadLayout.SplitHeads(k.Reshape(batch, context, Heads, HeadDim));
+        var v4 = HeadLayout.SplitHeads(v.Reshape(batch, context, Heads, HeadDim));
 
         var result = ScaledDotProductAttention.ComputeChecked(q4, k4, v4, Causal);        // [B, H, T, d_head]
 
         // Merge the heads: put the head axis back next to the feature axis and flatten the two into
         // one width again — "concatenate the heads". Then mix them with the output projection.
-        var merged = TensorMath.Transpose(result.Output, 1, 2).Reshape(batch, context, DModel);   // [B, T, d_model]
+        var merged = HeadLayout.MergeHeads(result.Output);   // [B, T, d_model]
         var output = OutputProjection.Forward(merged);
         return new AttentionOutput(output, result.AttentionWeights);
     }

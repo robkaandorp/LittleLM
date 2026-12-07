@@ -48,6 +48,37 @@ public sealed class Trainer
     }
 
     /// <summary>
+    /// Number of batch rows one parallel worker processes. Zero (the default) chooses a
+    /// sensible value for the model's context and the machine; 1 gives one row per worker.
+    /// A value greater than or equal to the batch size runs the step serially.
+    /// </summary>
+    /// <remarks>
+    /// Rows are independent: the only place they meet is the parameter gradients. Each worker
+    /// accumulates those in its own tensors and the trainer adds the workers' results in a
+    /// fixed order, so a parallel step is deterministic.
+    /// </remarks>
+    public int ParallelBatchSize { get; set; }
+
+    private int SliceSize(Batch batch)
+    {
+        if (ParallelBatchSize == int.MaxValue)
+        {
+            return batch.BatchSize;
+        }
+
+        if (ParallelBatchSize > 0)
+        {
+            return Math.Min(ParallelBatchSize, batch.BatchSize);
+        }
+
+        // Enough work to justify a worker, but at least 4 independent graphs on an 8-core box.
+        // Small batches stay serial; tiny matrices do not benefit from thread-pool overhead.
+        return batch.BatchSize >= 4 && batch.Positions >= 512
+            ? Math.Max(1, batch.BatchSize / Math.Max(1, Environment.ProcessorCount / 2))
+            : batch.BatchSize;
+    }
+
+    /// <summary>
     /// One optimisation step on <paramref name="batch"/>. Returns the loss *before* the update. The schedule,
     /// if any, sets the learning rate for this step first.
     /// </summary>
@@ -59,15 +90,94 @@ public sealed class Trainer
         }
 
         Optimizer.ZeroGrad();
-        var loss = Model.LossOn(batch);
-        if (!float.IsFinite(loss[0]))
+        var sliceSize = SliceSize(batch);
+        var slices = (batch.BatchSize + sliceSize - 1) / sliceSize;
+        var parallel = slices > 1;
+        var parameters = Optimizer.Parameters;
+
+        // One local gradient tensor per parameter and worker: no locks, no races, and the
+        // addition order at the end is fixed by the slice index rather than by thread timing.
+        var localGradients = new Tensor[slices][];
+        var localLosses = new float[slices];
+        for (var s = 0; s < slices; s++)
         {
-            throw new InvalidOperationException($"Step {step}: the loss is {loss[0]}; the model has diverged (try a lower learning rate).");
+            localGradients[s] = new Tensor[parameters.Count];
+            for (var p = 0; p < parameters.Count; p++)
+            {
+                localGradients[s][p] = new Tensor(parameters[p].Shape.ToArray());
+            }
         }
 
-        loss.Backward();
+        var touched = new HashSet<Tensor>[slices];
+        var counts = new int[slices];
+
+        void RunSlice(int s)
+        {
+            var start = s * sliceSize;
+            var count = Math.Min(sliceSize, batch.BatchSize - start);
+            counts[s] = count;
+            var input = new int[count * batch.Context];
+            var target = new int[count * batch.Context];
+            Array.Copy(batch.Inputs, start * batch.Context, input, 0, input.Length);
+            Array.Copy(batch.Targets, start * batch.Context, target, 0, target.Length);
+
+            var sink = new Dictionary<Tensor, Tensor>(parameters.Count);
+            for (var p = 0; p < parameters.Count; p++)
+            {
+                sink[parameters[p]] = localGradients[s][p];
+            }
+
+            Tensor.SetGradientSink(sink);
+            try
+            {
+                var sliceLoss = Model.LossOn(new Batch(input, target, count, batch.Context));
+                if (!float.IsFinite(sliceLoss[0]))
+                {
+                    throw new InvalidOperationException($"Step {step}: the loss is {sliceLoss[0]}; the model has diverged (try a lower learning rate).");
+                }
+
+                localLosses[s] = sliceLoss[0];
+                sliceLoss.Backward(count / (float)batch.BatchSize);
+            }
+            finally
+            {
+                touched[s] = Tensor.TakeGradientSinkTouched();
+                Tensor.SetGradientSink(null);
+            }
+        }
+
+        if (parallel)
+        {
+            Parallel.For(0, slices, RunSlice);
+        }
+        else
+        {
+            RunSlice(0);
+        }
+
+        // Merge in slice order: deterministic whatever order the workers finished in. A parameter
+        // no slice used stays null, so the optimiser's "unused parameter" check still fires.
+        for (var p = 0; p < parameters.Count; p++)
+        {
+            var parameter = parameters[p];
+            for (var s = 0; s < slices; s++)
+            {
+                if (touched[s].Contains(parameter))
+                {
+                    parameter.AddGrad(localGradients[s][p]);
+                }
+            }
+        }
+
+        var loss = 0d;
+        for (var s = 0; s < slices; s++)
+        {
+            loss += localLosses[s] * counts[s];
+        }
+
+        loss /= batch.BatchSize;
         Optimizer.Step();
-        return loss[0];
+        return (float)loss;
     }
 
     /// <summary>

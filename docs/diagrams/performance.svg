@@ -1,0 +1,131 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  LittleLM — Explainer diagram: milestone M9, what makes the same training step cheaper.
+  Measurements are from experiments/performance.cs, Release, .NET 11, AVX2, 8 logical cores.
+  Open in a browser.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 820" width="1200" height="820" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#37474f"/>
+    </marker>
+    <style>
+      .title    { font-size: 23px; font-weight: 600; fill: #102027; }
+      .subtitle { font-size: 13px; fill: #546e7a; }
+      .heading  { font-size: 17px; font-weight: 600; fill: #102027; }
+      .body     { font-size: 12px; fill: #263238; }
+      .code     { font-size: 12px; fill: #37474f; font-family: Consolas, Menlo, monospace; }
+      .small    { font-size: 11px; fill: #546e7a; }
+      .tiny     { font-size: 10px; fill: #546e7a; }
+      .center   { font-size: 12px; fill: #263238; text-anchor: middle; }
+      .centerSmall { font-size: 11px; fill: #546e7a; text-anchor: middle; }
+      .lane     { fill: #e3f2fd; stroke: #1e88e5; stroke-width: 1.2; }
+      .laneHot  { fill: #bbdefb; stroke: #1e88e5; stroke-width: 1.2; }
+      .graph    { fill: #e8f5e9; stroke: #43a047; stroke-width: 1.5; }
+      .grad     { fill: #f3e5f5; stroke: #8e24aa; stroke-width: 1.2; }
+      .m7       { fill: #ffccbc; stroke: #e64a19; stroke-width: 1.2; }
+      .m9       { fill: #b2dfdb; stroke: #00897b; stroke-width: 1.2; }
+      .arrow    { stroke: #37474f; stroke-width: 2; fill: none; marker-end: url(#arrow); }
+      .guide    { stroke: #b0bec5; stroke-width: 1; stroke-dasharray: 4 3; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="820" fill="#ffffff"/>
+  <text x="30" y="36" class="title">Milestone M9 — the same arithmetic, less waiting</text>
+  <text x="30" y="58" class="subtitle">The model and the loss do not change. SIMD shortens the inner loop; independent batch slices use the cores; deterministic merging keeps the numbers honest.</text>
+
+  <!-- Panel 1: SIMD matmul -->
+  <text x="30" y="98" class="heading">1 · MatMul: vectorise the update, not the formula</text>
+  <text x="30" y="119" class="code">C[i, j] += A[i, k] · B[k, j]   →   for each k: C-row += A[i,k] · B-row</text>
+
+  <text x="38" y="151" class="small">B-row / destination row</text>
+  <g>
+    <rect x="38" y="161" width="44" height="34" class="laneHot"/><rect x="82" y="161" width="44" height="34" class="laneHot"/>
+    <rect x="126" y="161" width="44" height="34" class="laneHot"/><rect x="170" y="161" width="44" height="34" class="laneHot"/>
+    <rect x="214" y="161" width="44" height="34" class="laneHot"/><rect x="258" y="161" width="44" height="34" class="laneHot"/>
+    <rect x="302" y="161" width="44" height="34" class="laneHot"/><rect x="346" y="161" width="44" height="34" class="laneHot"/>
+    <text x="214" y="183" class="center">one Vector&lt;float&gt; = 8 lanes (AVX2 on this machine)</text>
+    <rect x="38" y="207" width="44" height="34" class="lane"/><rect x="82" y="207" width="44" height="34" class="lane"/>
+    <rect x="126" y="207" width="44" height="34" class="lane"/><rect x="170" y="207" width="44" height="34" class="lane"/>
+    <rect x="214" y="207" width="44" height="34" class="lane"/><rect x="258" y="207" width="44" height="34" class="lane"/>
+    <rect x="302" y="207" width="44" height="34" class="lane"/><rect x="346" y="207" width="44" height="34" class="lane"/>
+    <text x="60" y="229" class="centerSmall">j₀</text><text x="104" y="229" class="centerSmall">j₁</text>
+    <text x="148" y="229" class="centerSmall">j₂</text><text x="192" y="229" class="centerSmall">j₃</text>
+    <text x="236" y="229" class="centerSmall">j₄</text><text x="280" y="229" class="centerSmall">j₅</text>
+    <text x="324" y="229" class="centerSmall">j₆</text><text x="368" y="229" class="centerSmall">j₇</text>
+  </g>
+  <text x="38" y="263" class="code">destination[j..j+7] += factor · source[j..j+7]</text>
+  <text x="38" y="284" class="small">Scalar tail handles the last 0–7 elements; ScalarAddScaled stays as the executable reference.</text>
+  <text x="38" y="307" class="small">The dot product keeps four accumulators to break the addition dependency chain.</text>
+
+  <line x1="410" y1="88" x2="410" y2="326" class="guide"/>
+
+  <!-- Panel 2: batch slices -->
+  <text x="440" y="98" class="heading">2 · Train: split the batch where rows are independent</text>
+  <rect x="444" y="119" width="720" height="48" fill="#fff8e1" stroke="#fb8c00" stroke-width="1.4"/>
+  <text x="804" y="139" class="center">one batch, 16 rows × 128 positions — rows never attend to each other</text>
+  <text x="804" y="157" class="centerSmall">the only place the rows meet is the sum of their parameter gradients</text>
+
+  <path d="M804 167 L530 201" class="arrow"/>
+  <path d="M804 167 L687 201" class="arrow"/>
+  <path d="M804 167 L920 201" class="arrow"/>
+  <path d="M804 167 L1075 201" class="arrow"/>
+
+  <g>
+    <rect x="451" y="203" width="158" height="76" class="graph"/>
+    <rect x="608" y="203" width="158" height="76" class="graph"/>
+    <rect x="841" y="203" width="158" height="76" class="graph"/>
+    <rect x="996" y="203" width="158" height="76" class="graph"/>
+    <text x="530" y="224" class="center">slice 0</text><text x="530" y="241" class="centerSmall">forward + backward</text><text x="530" y="260" class="centerSmall">seed = positions₀ / positions</text>
+    <text x="687" y="224" class="center">slice 1</text><text x="687" y="241" class="centerSmall">forward + backward</text><text x="687" y="260" class="centerSmall">seed = positions₁ / positions</text>
+    <text x="920" y="224" class="center">slice 2</text><text x="920" y="241" class="centerSmall">forward + backward</text><text x="920" y="260" class="centerSmall">seed = positions₂ / positions</text>
+    <text x="1075" y="224" class="center">slice 3</text><text x="1075" y="241" class="centerSmall">forward + backward</text><text x="1075" y="260" class="centerSmall">seed = positions₃ / positions</text>
+  </g>
+
+  <path d="M530 279 L668 318" class="arrow"/>
+  <path d="M687 279 L736 318" class="arrow"/>
+  <path d="M920 279 L870 318" class="arrow"/>
+  <path d="M1075 279 L943 318" class="arrow"/>
+  <rect x="657" y="320" width="295" height="48" class="grad"/>
+  <text x="804" y="340" class="center">merge private gradients in slice order 0, 1, 2, 3</text>
+  <text x="804" y="358" class="centerSmall">never in worker-completion order — so a parallel run is deterministic</text>
+
+  <line x1="30" y1="390" x2="1170" y2="390" class="guide"/>
+
+  <!-- Panel 3: measured results -->
+  <text x="30" y="423" class="heading">3 · Measured: M7 scalar, one graph → M9 SIMD, batch slices</text>
+  <text x="30" y="444" class="small">Release, batch 16, forward + backward + AdamW. Bars share one scale; lower is better.</text>
+
+  <text x="36" y="481" class="body">Reference — 826,433 parameters</text>
+  <text x="310" y="481" class="small">M7</text>
+  <rect x="360" y="463" width="695" height="25" class="m7"/>
+  <text x="1066" y="481" class="body">2,420.5 ms</text>
+  <text x="310" y="515" class="small">M9</text>
+  <rect x="360" y="497" width="85.8" height="25" class="m9"/>
+  <text x="456" y="515" class="body">298.4 ms — 8.1× faster, 846 → 6,864 tok/s</text>
+
+  <text x="36" y="557" class="body">Small — 79,553 parameters</text>
+  <text x="310" y="557" class="small">M7</text>
+  <rect x="360" y="539" width="42.6" height="25" class="m7"/>
+  <text x="413" y="557" class="body">148.5 ms</text>
+  <text x="310" y="591" class="small">M9</text>
+  <rect x="360" y="573" width="11.3" height="25" class="m9"/>
+  <text x="382" y="591" class="body">39.2 ms — 3.8× faster, 6,897 → 26,154 tok/s</text>
+
+  <!-- Dot product and honest notes -->
+  <rect x="36" y="625" width="366" height="60" fill="#e3f2fd" stroke="#1e88e5"/>
+  <text x="219" y="649" class="center">Dot product, length 512</text>
+  <text x="219" y="672" class="center"><tspan font-weight="600">0.0014 → 0.0003 ms (4.5×)</tspan> — 8 lanes, 4 accumulators</text>
+
+  <rect x="422" y="625" width="366" height="60" fill="#fff3e0" stroke="#fb8c00"/>
+  <text x="605" y="649" class="center">The honest cost</text>
+  <text x="605" y="672" class="center">managed allocation 2,286.1 → 2,460.5 MiB/step (+8 %)</text>
+
+  <rect x="808" y="625" width="362" height="60" fill="#eceff1" stroke="#78909c"/>
+  <text x="989" y="649" class="center">Not every shape is faster</text>
+  <text x="989" y="672" class="center">small matrices pay SIMD overhead; nested matmul parallelism defaults off</text>
+
+  <text x="36" y="728" class="body">Equivalence: SIMD changes addition order, so fast kernels are checked within tolerance, not bitwise equality.</text>
+  <text x="36" y="751" class="body">Head layout and row scheduling are exact permutations and match bitwise; a regression test now also checks gradient shape.</text>
+  <text x="36" y="777" class="small">The 5× acceptance criterion is met on the 826,433-parameter reference configuration. No weights, data, loss function or checkpoints change.</text>
+</svg>

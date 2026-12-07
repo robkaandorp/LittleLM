@@ -3,7 +3,7 @@
 > A step-by-step reconstruction of a GPT-style language model in C# / .NET 11, for education.
 > This document is the source of truth for *why* and *how* we build what we build. It is updated at every milestone.
 
-**Status:** M8 complete. **Next:** M9 — Performance. **Last updated:** milestone 8.
+**Status:** M9 complete. **Next:** M10 — stretch goals. **Last updated:** milestone 9.
 
 ---
 
@@ -372,7 +372,8 @@ acceptance criteria are met and this document is updated.
     non-empty batch dimensions are an error (no implicit broadcasting, D-003). Rank-1·rank-1 is refused:
     that is `Dot`.
   - **Loop order.** The matmul iterates `i, k, j` instead of the textbook `i, j, k`, so the innermost loop
-    reads B and writes C contiguously. Still a plain triple loop; M9 will benchmark it against SIMD.
+    reads B and writes C contiguously. Still a plain triple loop in the M1 baseline; M9 keeps it as
+    `MatMulNaive` and benchmarks the SIMD replacement against it.
   - **Bias is explicit.** `TensorMath.AddToRows(x, bias)` adds a vector to every last-axis slice. No
     shape-broadcasting machinery; the design-doc rule held up well.
   - **Negative axes are rejected.** A first draft treated *any* negative axis in `Sum(axis)` as "reduce
@@ -381,7 +382,8 @@ acceptance criteria are met and this document is updated.
     and for one entry of a 2×3·3×2 product were miscomputed on paper; the tests disagreed, the code was right.
     The lesson is recorded in §6.6: write the hand computation down *in* the test so it can be audited.
   - **Baseline for M9** (`matmul-cost.cs`, this machine, single thread): ≈1.7 GFLOP/s and ≈8× time per
-    doubling of n, i.e. the expected cubic cost. n=512: ≈157 ms; n=1024: ≈1.2 s.
+    doubling of n, i.e. the expected cubic cost. n=512: ≈157 ms; n=1024: ≈1.2 s. These original M1 numbers are
+    the historical baseline; this experiment now calls `MatMulNaive` explicitly so it remains one.
 
 ### M2 — Autograd engine ✅
 - **Concept:** every operation records its inputs and knows how to propagate a gradient backwards; `Backward()` walks the graph in reverse topological order.
@@ -603,12 +605,71 @@ acceptance criteria are met and this document is updated.
     characters travel with the weights (D-038). A version-1 file is refused with a message that says to retrain
     (`CheckpointRefusesAVersionWithoutAVocabulary`).
 
-### M9 — Performance
+### M9 — Performance ✅
 - **Concept:** where the time actually goes; SIMD; allocations; parallelism.
 - **Deliverables:** benchmark suite (BenchmarkDotNet is the one allowed dev-time dependency); `Vector<float>`-based
   dot product and MatMul kernels; allocation audit of the training step; `Parallel.For` over the batch dimension.
 - **Acceptance:** before/after numbers documented here; outputs bitwise-identical (or within tolerance) to the naive
   version; a training step is at least 5× faster than the M7 baseline on the reference configuration.
+- **Outcome (done):** 295 tests green (+13), build clean. Files: `VectorMath.cs` (SIMD `Dot`, `AddScaled`, scalar
+  references), `TensorMath.cs` (`MatMulOptions`, `MatMulNaive`, SIMD/parallel matmul), `Attention.cs` (direct head
+  split/merge), `Tensor.Autograd.cs` (weighted `Backward`, thread-local gradient sinks), `Trainer.cs` (batch slices),
+  `tests/LittleLM.Benchmarks`, `tests/LittleLM.Tests/PerformanceTests.cs`, `experiments/performance.cs`, and
+  [`diagrams/performance.svg`](diagrams/performance.svg). The acceptance run is **8.1× faster** on the reference model
+  and **3.8× faster** on the small model; the 5× criterion is met. The details and honest trade-offs follow.
+  - **Where the time goes.** M7's general matmul was already `i-k-j`, so the inner loop read B and wrote C
+    contiguously, but it still did one scalar multiply-add at a time. The M9 inner loop is
+    `destination += factor · source` (`VectorMath.AddScaled`, 8 floats per `Vector<float>` on this AVX2 machine).
+    The vector dot product uses 4 accumulators to break the addition dependency chain, a vector-sized main loop
+    and a scalar tail; the scalar `ScalarDot` and `ScalarAddScaled` remain as executable references.
+  - **Equivalence, not bit-identity.** Float32 addition is not associative, so changing its order changes the last
+    bits. The fast paths agree with the scalar references within tolerance: dot products (including every length
+    around the vector width), AXPY, shared/batched matmul values, and matmul gradients. Parallel matmul rows are
+    independently writable and therefore match the serial kernel **bitwise**. Direct head split/merge is an exact
+    permutation and matches the old `Reshape` + general `Transpose` path bitwise; its backward pass had to be
+    caught by gradient tests rather than assumed from the forward permutation. A final direct probe found the split's
+    gradient values were right but its shape was the flattened `[B,T,H·d]`; the backward reshape now restores the
+    source shape explicitly, and a regression test asserts it.
+  - **One graph is split into weighted graphs.** `Trainer.Step` slices the batch into contiguous row ranges and
+    runs each forward/backward graph independently. Each slice seeds with `slicePositions / batchPositions`, so the
+    sum of slice gradients is the gradient of the batch's position-weighted mean; the returned loss is weighted
+    the same way. Uneven final slices are covered by a test. Parameters keep null gradients when no slice used
+    them, preserving the optimiser's "unused parameter" error. Slices merge in a fixed order, not worker-completion
+    order, which is why loss, gradients and parameters agree with a serial step.
+  - **Parallelism at one level only.** Each worker accumulates parameter gradients into private tensors through a
+    thread-local gradient sink, then the trainer merges them in slice order with no locks. Matmul-level parallelism
+    exists (`MaxDegreeOfParallelism`, `ParallelThreshold`) but defaults to 1: nested thread-pool work over many small
+    matmuls was slower. Batch slices are also the right granularity because their rows are independent — there is
+    only one merge point, not one synchronisation per matmul.
+  - **Measured on this machine** (Release, .NET 11, AVX2, 8-lane vectors; `experiments/performance.cs`).
+    Dot products: 3.8–4.5× over scalar. One-thread matmul: 5.2–7.0×, with shape-dependent gains:
+    `[128,128]·[128,128]` 1.09 → 0.17 ms, `[2048,512]·[512,128]` 70.03 → 11.32 ms. Small matrices can get slower
+    from overhead, so there is no universal "SIMD = N×" claim.
+  - **End-to-end step, batch 16, forward + backward + AdamW.** Reference (826,433 parameters): **2,420.5 → 298.4 ms,
+    8.1×, 846 → 6,864 tok/s**. Small (79,553): **148.5 → 39.2 ms, 3.8×, 6,897 → 26,154 tok/s**. One-row-per-worker
+    is slightly slower (300.8 ms) than the automatic slice size and allocates more: 3,157.7 versus 2,460.5 MiB/step.
+  - **Where the speedup goes.** SIMD alone on the reference model's serial graph is about 2.4×; batch-slice
+    parallelism supplies the rest. The M9 "8.1×" number uses the same machine, model, synthetic batch and harness
+    as the M7-column kernel (`UseSimd: false`, serial graph). An independent M7 worktree run at commit `8160fdf`
+    measured 3,485.7 ms/step; M9 runs on the same machine measured about 0.3 s, so the conservative conclusion is
+    the 8.1× same-harness comparison, not the larger cross-run ratio.
+  - **Allocation audit — a measured trade-off, not a free lunch.** The serial reference step allocates 2,286.1 MiB,
+    the automatic sliced step 2,460.5 MiB (BenchmarkDotNet: 4,578.48 → 4,927.07 MB per benchmark operation, which
+    contains two steps plus setup). Splitting the graph duplicates per-step state and creates one private gradient
+    tensor per parameter per worker, so time goes down while managed allocation goes up about 8 %. The one-row
+    slice setting is the cautionary number: 3,157.7 MiB/step and a slower 300.8 ms. The educational choice is to
+    keep the simpler deterministic partition rather than a lock-based shared-gradient accumulator.
+  - **Benchmark suite.** `tests/LittleLM.Benchmarks` has vector kernels, the model's matmul shapes, and a full
+    training step. `RecordedRunConfig` uses BenchmarkDotNet defaults; `--job short`/`--job dry` are for iteration
+    (the latter does not produce meaningful numbers). The package is **BenchmarkDotNet 0.16.0-preview.2**, the one
+    dev-only dependency of the milestone: 0.15.8 builds but its runtime version detection does not support .NET 11.
+    The reference training benchmark intentionally uses real 826k-parameter models and is memory-hungry; all
+    benchmarks are excluded from the ordinary test run.
+  - **Observed on the real CLI.** Small-model training on Tiny Shakespeare runs at ≈ 18,500–20,900 tokens/s after warm-up
+    (M7 measured 5,035), about 3.7–4.1× the old end-to-end CLI throughput, and 200 steps take ≈ 16 s end-to-end
+    in Release including data loading and a final validation pass. The 200-step loss is 2.454, still below the bigram baseline; the optimisation changed speed,
+    not the model's target. Generation is unchanged by M9 (still one whole-context forward per character); the
+    KV cache is M10.
 
 ### M10 — Stretch goals (pick and choose)
 - Import a nanoGPT checkpoint (`.pt` → raw tensors) and sample from it.
@@ -636,14 +697,17 @@ src/LittleLM.Core/                # the library: everything educational
   (Tensor.cs, TensorMath.cs, Format.cs, VectorMath.cs sit at the root of the project)
 src/LittleLM.Cli/                 # inspect (M6), train (M7), sample (M8) — all built
 tests/LittleLM.Tests/             # xUnit v3; one test class per component, plus GradCheckTests
+tests/LittleLM.Benchmarks/        # BenchmarkDotNet (M9, dev-only), benchmark classes + Run
 experiments/                      # single-file apps: dotnet run experiments/xxx.cs
+  performance.cs                  # M9 before/after measurements (Release)
 docs/DESIGN.md
   docs/diagrams/  explainer SVGs, one per concept (listed in the README)
 data/                             # corpora (Tiny Shakespeare)
 ```
 
 As built: the tensor files are flat in `LittleLM.Core/` (`Tensor.cs`, `TensorMath.cs`, `Format.cs`, `VectorMath.cs`)
-rather than in a `Tensors/` folder — four files did not need a folder of their own.
+rather than in a `Tensors/` folder — four files did not need a folder of their own. M9 adds a benchmark executable
+under `tests/`; it is part of the solution but deliberately not part of `dotnet test`.
 
 ### 6.2 The `Tensor` type
 
@@ -738,15 +802,25 @@ composition of the ones above.
 - **Reproducibility:** all randomness flows through one seeded `System.Random`; a fixed seed gives identical runs on the same machine.
 - **Non-finite guards:** `Trainer` checks for `NaN`/`∞` in the loss every step and fails loudly with the step number.
 
-### 6.5 Performance (deferred to M9, designed for now)
+### 6.5 Performance (M9)
 
 - **Loops in memory order.** Row-major access with the innermost loop over the last dimension is the single
-  biggest win in naive code.
-- **SIMD.** `System.Numerics.Vector<float>` (in the base library; 8 lanes per op on this machine) for the dot products
-  inside `MatMul` and for elementwise ops. Verified in-box in .NET 11 — no package needed.
-- **Allocations.** Reuse output buffers inside the training step; the autograd tape is the main allocation source.
-- **Parallelism.** `Parallel.For` over the batch dimension is embarrassingly parallel and keeps the code simple.
-- **Measurement first.** We benchmark before and after every change; an optimisation without a number is an anecdote.
+  biggest win in naive code. M7's `i-k-j` order is retained; only its innermost update is vectorised.
+- **SIMD.** `System.Numerics.Vector<float>` (in the base library; 8 lanes per op on this machine) is used for
+  `destination += factor · source` inside `MatMul` and for dot products. Four accumulators reduce serial
+  dependencies; scalar tails handle arbitrary lengths, and scalar references stay available for verification.
+- **Allocations.** We measure with `GC.GetTotalAllocatedBytes` and BenchmarkDotNet's `MemoryDiagnoser`.
+  The audit showed graph tape dominates; splitting the batch into private graphs buys time with about 8% more
+  managed allocation, so "reuse all buffers" was not allowed to become a false claim. Small matrices and tiny
+  batches remain serial because thread-pool overhead is real.
+- **Parallelism.** `Parallel.For` over independent batch slices, each with a private gradient sink, is
+  deterministic because merge order is the slice order. Matmul row parallelism is available but off by default:
+  composing two levels of parallelism was slower, not faster.
+- **Numerical compatibility.** Optimisations preserve values within a tolerance, not bit-for-bit equality.
+  Exact permutations (head layout, row-parallel scheduling) are tested for bit equality.
+- **Measurement first.** The BenchmarkDotNet project and `experiments/performance.cs` record before/after
+  numbers. An optimisation without a number is an anecdote; a speedup without a shape, model and build named is
+  an incomplete number.
 
 ### 6.6 Testing strategy
 
@@ -836,6 +910,11 @@ Short, dated decisions with their rationale. Changed decisions are recorded, not
 | D-038 | A checkpoint (format version 2) carries the vocabulary: the characters in ID order, 2 bytes each, between the configuration and the parameters; version-1 files are refused with a message that says to retrain | M7 stored no tokenizer because the same corpus always rebuilds the same IDs — but `sample` must decode without the corpus, and a model whose IDs cannot be looked up is useless. 134 bytes for Shakespeare against a dependency on a 1 MB download at generation time | Rebuilding the tokenizer from `--data` at sampling time (works, but couples generating to the training corpus); storing the whole corpus in the file |
 | D-039 | Sampling applies temperature, then top-k, then the softmax, then the nucleus; the nucleus is the *smallest* set of most likely tokens whose probability reaches `p`; `temperature ≤ 0` (and top-k 1) is greedy; ties at a cut go to the lower index | A logit cut before the softmax is a probability cut (the softmax is monotone) and skips exponentials for tokens about to be dropped; the nucleus needs probabilities, so it must follow. nanoGPT keeps a token when the probability *before* it exceeds `p`, which can leave the nucleus one token larger than "the smallest set that reaches p"; ours is the definition in the literature and is never empty. Breaking ties by index keeps "greedy is deterministic" true even for a model that cannot decide | Applying top-k after the softmax (same result, more work); nanoGPT's off-by-one nucleus; a temperature of exactly 0 as a shortcut only — kept, since `T → 0` and `T = 0` must agree |
 | D-040 | Generation recomputes the model on the whole context window for every token — `Generator` is a static loop over `Gpt.Forward`, not a cache inside the model | The clearest possible picture of the autoregressive loop from design §4.2: one pass, one prediction, append, repeat, with nothing hidden in a layer's state. It costs a pass over 64 positions per token instead of 1; a KV cache is the M10 exercise that changes exactly that and nothing else | A KV cache now (hides the loop the milestone exists to teach); batched generation (irrelevant for one text) |
+| D-041 | Keep the scalar M7 matmul as `MatMulNaive`; make the normal `MatMul` use an `i-k-j` SIMD AXPY kernel, with `MatMulOptions(UseSimd, MaxDegreeOfParallelism, ParallelThreshold)` for explicit control | The old kernel is the baseline for both tests and benchmarks; a single switch lets a reader see the difference without maintaining a parallel implementation of every layer. SIMD changes accumulation order, so agreement is specified by tolerance, not bit-identity | Delete the naive kernel after testing; require bit-identical floats (impossible for reassociated sums); one hard-coded production path |
+| D-042 | Parallelise a training step over contiguous batch slices, not inside every matmul | Batch rows are independent and meet only at parameter gradients; one graph per slice gives one merge point per step. Per-matmul thread-pool calls are many, small and nested, and measured slower | `Parallel.For` inside every matmul (available but off by default); one shared gradient tensor with locks (non-deterministic and contended) |
+| D-043 | Give each batch slice a private gradient sink, merge touched parameters in slice order, and weight each slice's loss/seed by its share of positions | Independent slices reproduce the batch-mean gradient; fixed merge order makes the step deterministic; preserving touchedness keeps the optimizer's missing-gradient diagnostic alive | Merge in completion order (non-deterministic); always create zero gradients for unused parameters (silently accepts broken wiring); average slice losses without position weighting |
+| D-044 | Use portable `Vector<float>` with scalar tails and reference loops, not hardware-specific intrinsics or a tensor package | The base class library supplies 8-lane vectors on this machine, the code remains readable and portable, and a scalar oracle stays executable alongside the fast path | `System.Numerics.Tensors` / `TensorPrimitives` package (hides the kernel); AVX2 intrinsics (faster only on one ISA, too much noise for the lesson) |
+| D-045 | BenchmarkDotNet 0.16.0-preview.2 is the sole M9 dev-only dependency, isolated in `tests/LittleLM.Benchmarks` | The release line that recognises the .NET 11 runtime is required; the package must not leak into Core or the CLI. The project is in the solution but not in `dotnet test` | 0.15.8 (fails at runtime on .NET 11: `GetRuntimeVersion not implemented for NotRecognized`); a hand-rolled stopwatch harness alone (kept as `experiments/performance.cs` for teaching, but weaker statistics) |
 
 ---
 

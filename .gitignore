@@ -61,3 +61,7 @@ data/
 
 # Trained checkpoints are built, not committed
 *.lm
+
+# BenchmarkDotNet generated projects, results and auto-generated run folders
+.bdn/
+BenchmarkDotNet.Artifacts/

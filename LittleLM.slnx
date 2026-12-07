@@ -4,6 +4,7 @@
     <Project Path="src/LittleLM.Core/LittleLM.Core.csproj" />
   </Folder>
   <Folder Name="/tests/">
+    <Project Path="tests/LittleLM.Benchmarks/LittleLM.Benchmarks.csproj" />
     <Project Path="tests/LittleLM.Tests/LittleLM.Tests.csproj" />
   </Folder>
 </Solution>

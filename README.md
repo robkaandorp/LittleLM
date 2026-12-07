@@ -25,6 +25,7 @@ they are plain text and need no tools.
 | [`gpt-model.svg`](docs/diagrams/gpt-model.svg) | The whole model from tokens to logits, with shapes at every stage, and where the 826,433 parameters are |
 | [`training-loop.svg`](docs/diagrams/training-loop.svg) | One step of training — sample a batch, forward, backward, set the learning rate, update, measure — around the train/validation split, with the warm-up/cosine learning-rate curve drawn from its formula |
 | [`sampling.svg`](docs/diagrams/sampling.svg) | The generation loop — the text so far, one forward pass, ÷ temperature, top-k, softmax, nucleus, draw, append — and the same eight logits drawn as bars under each setting |
+| [`performance.svg`](docs/diagrams/performance.svg) | What M9 changes: SIMD lanes in the matmul inner loop, the batch split into independent graphs with a deterministic gradient merge, and the measured before/after step times |
 
 ## Why?
 
@@ -61,13 +62,14 @@ deliverables and acceptance criteria for each are in the [design document](docs/
 | M6 | ✅ Transformer block | Residual connections, layer norm, stacking blocks, output head |
 | M7 | ✅ Training a GPT | Next-token prediction over a batch, AdamW, learning-rate warm-up and decay, baselines, overfitting and the validation split |
 | M8 | ✅ Generation | The autoregressive loop, greedy decoding, temperature, top-k and nucleus sampling, what a checkpoint must carry |
-| M9 | Performance | SIMD with `Vector<T>`, allocations, parallelism, profiling |
+| M9 | ✅ Performance | SIMD with `Vector<T>`, allocations, parallelism, profiling |
 | M10 | Stretch goals | Checkpoint import, evaluation, KV cache, mixed precision |
 
-**Current status: M8 done — the model trains on Tiny Shakespeare and generates from a checkpoint.** The small
-configuration (79,553 parameters) reaches a held-out loss of 2.44 in 200 steps and 2.20 in 600, against 3.35 for
-a letter count and 2.48 for a "previous letter" count; its output is English-looking gibberish. Next up: M9,
-making the training step faster.
+**Current status: M9 done — the model trains, generates, and is measured faster.** The small configuration
+(79,553 parameters) reaches a held-out loss of 2.44 in 200 steps and 2.20 in 600, against 3.35 for a letter count
+and 2.48 for a "previous letter" count; its output is English-looking gibberish. M9 made the reference training
+step **8.1× faster** (2,420.5 → 298.4 ms, batch 16) and the small step **3.8× faster** (148.5 → 39.2 ms), with
+before/after numbers in the [design document](docs/DESIGN.md#5-milestones). Next up: M10's stretch goals.
 
 ## Project layout
 
@@ -79,7 +81,8 @@ global.json                # pins the .NET 11 SDK
 │   ├── LittleLM.Core/       # tensors, autograd, layers, model, training (class library)
 │   └── LittleLM.Cli/        # command-line front end: inspect (M6), train (M7), sample (M8)
 ├── tests/
-│   └── LittleLM.Tests/      # xUnit v3 tests, including numerical gradient checks
+│   ├── LittleLM.Tests/      # xUnit v3 tests, including numerical gradient checks
+│   └── LittleLM.Benchmarks/ # BenchmarkDotNet suite for M9 (dev-time only)
 ├── experiments/             # single-file C# scripts (dotnet run experiments/xxx.cs)
 ├── data/                    # small training corpora (not committed if large)
 └── docs/
@@ -90,8 +93,9 @@ global.json                # pins the .NET 11 SDK
 ## Getting started
 
 **Prerequisites:** [.NET 11 SDK](https://dotnet.microsoft.com/download/dotnet/11.0) or newer.
-No other dependencies for building and running — in particular no ML libraries, no Python, no GPU.
-(The test project uses xUnit v3; those are the only NuGet packages in the repository.)
+No other dependencies for the model, CLI or experiments — in particular no ML libraries, no Python, no GPU.
+(The test project uses xUnit v3; the benchmark project uses BenchmarkDotNet 0.16.0-preview.2. Those are the only
+NuGet packages in the repository, and neither is referenced by `LittleLM.Core` or `LittleLM.Cli`.)
 
 ```bash
 dotnet build          # build everything
@@ -110,16 +114,36 @@ dotnet run experiments/attention.cs               # M5: the causal mask, √d sc
 dotnet run experiments/gpt.cs                      # M6: where the parameters are, an untrained model's guesses, a model memorising a sentence, the cost of a step
 dotnet run experiments/train.cs                    # M7: the baselines, the overfit sanity check, a loss curve in characters, what a trained model says, SGD against AdamW
 dotnet run experiments/sample.cs                   # M8: the model's next-character distribution, the same seed under each sampling strategy, how many candidates top-k and the nucleus keep
+dotnet run -c Release experiments/performance.cs  # M9: scalar vs SIMD dot product, matmul, and a full training step
 dotnet run --project src/LittleLM.Cli -- inspect   # M6: the structure and parameter count of the reference model (try --layers 2 --heads 8)
 dotnet run --project src/LittleLM.Cli -- train     # M7: train the small model on Tiny Shakespeare for 1,000 steps and save littlelm.lm (≈ 9 minutes)
 dotnet run --project src/LittleLM.Cli -- sample    # M8: continue "ROMEO:" from littlelm.lm, 300 characters at temperature 0.8 with top-k 40
 ```
 
+### Benchmarks and performance
+
+Benchmarks need an optimised build. The suite covers the vector kernels, the matmul shapes the model uses, and a
+complete AdamW training step on both the small and reference configurations:
+
+```bash
+dotnet run -c Release --project tests/LittleLM.Benchmarks -- --filter *Vector*
+dotnet run -c Release --project tests/LittleLM.Benchmarks -- --filter *MatMul*
+dotnet run -c Release --project tests/LittleLM.Benchmarks -- --filter *TrainingStep*
+dotnet run -c Release --project tests/LittleLM.Benchmarks -- --list flat
+dotnet run -c Release --project tests/LittleLM.Benchmarks -- --filter *Vector* --job short
+```
+
+`--job dry` is only a smoke test and its numbers are meaningless; `--job short` is for iteration; omit either for a
+recorded run. The reference training benchmark uses real 826k-parameter models and is memory-hungry. Full numbers
+and the allocation trade-off are in the [design document](docs/DESIGN.md#5-milestones).
+
 ### Training
 
 `train` prints two baselines first — the loss of predicting each character from its overall frequency (unigram)
 and from the preceding character (bigram) — because a model only "knows something about sequences" once its
-loss on held-out text is below them. It then prints one line per 50 steps and writes a checkpoint (numbers from a Release build; a Debug build of the same run is about 2.7 times slower):
+loss on held-out text is below them. It then prints one line per 50 steps and writes a checkpoint. Since M9 the
+small model trains at ≈ 18,500–20,900 tokens/s in a Release build (the numbers below are from the M7 baseline;
+this M9 checkout keeps the same loss curve while running about 3.7–4.1× faster end-to-end):
 
 ```text
 Baselines on the held-out 111,540 tokens: unigram 3.347, bigram 2.482 (a model must get below these to know anything about sequences)
@@ -167,7 +191,8 @@ curl -o data/tiny-shakespeare.txt https://raw.githubusercontent.com/karpathy/cha
 2. **One new idea at a time.** Each milestone introduces a single concept and is verified by tests before moving on.
 3. **Numbers must match.** Every differentiable operation is checked against a numerical gradient; every
    layer is checked against a hand-computed example.
-4. **Zero external dependencies.** Only the .NET base class library, so everything you see is something you can read.
+4. **Zero runtime dependencies.** The model and CLI use only the .NET base class library; the benchmark
+   dependency (M9) is dev-only, so everything in the model is still something you can read.
 5. **Small enough to read in an afternoon.** The whole model should fit in a few hundred lines.
 
 ## References

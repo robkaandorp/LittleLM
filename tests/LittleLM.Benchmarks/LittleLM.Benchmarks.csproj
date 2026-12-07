@@ -1,0 +1,22 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>LittleLM.Benchmarks</RootNamespace>
+    <AssemblyName>LittleLM.Benchmarks</AssemblyName>
+    <!-- A benchmark is only meaningful in an optimised build; the README says so too. -->
+    <Optimize>true</Optimize>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- The one allowed dev-time dependency of design §5's M9 deliverables. It never ships
+         in LittleLM.Core or the CLI; only the benchmark executable references it. -->
+    <PackageReference Include="BenchmarkDotNet" Version="0.16.0-preview.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/LittleLM.Core/LittleLM.Core.csproj" />
+  </ItemGroup>
+
+</Project>
