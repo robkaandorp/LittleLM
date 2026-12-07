@@ -39,7 +39,16 @@ internal static class GradientCheck
     /// </summary>
     public static void Check(ILayer layer, Tensor x) => Check(() => layer.Forward(x), layer.Parameters().ToArray());
 
-    private static void Check(Func<Tensor> f, Tensor[] inputs)
+    /// <summary>
+    /// Checks the gradients of the given tensors through an arbitrary computation, e.g. a whole model's loss.
+    /// <paramref name="tolerance"/> overrides the default absolute error for compositions where the fixed step
+    /// is coarse relative to the parameters' scale (document the reason at the call site).
+    /// </summary>
+    public static void Check(float tolerance, Func<Tensor> f, params Tensor[] inputs) => Check(tolerance, f, (ReadOnlySpan<Tensor>)inputs);
+
+    private static void Check(Func<Tensor> f, Tensor[] inputs) => Check(Tolerance, f, (ReadOnlySpan<Tensor>)inputs);
+
+    private static void Check(float tolerance, Func<Tensor> f, ReadOnlySpan<Tensor> inputs)
     {
         foreach (var input in inputs)
         {
@@ -71,8 +80,8 @@ internal static class GradientCheck
                 var error = MathF.Abs(numerical - analytic);
 
                 Assert.True(
-                    error <= Tolerance,
-                    $"{input.Describe()}[{i}]: autograd {analytic:G6}, numerical {numerical:G6}, error {error:G3} exceeds {Tolerance}");
+                    error <= tolerance,
+                    $"{input.Describe()}[{i}]: autograd {analytic:G6}, numerical {numerical:G6}, error {error:G3} exceeds {tolerance}");
             }
         }
     }

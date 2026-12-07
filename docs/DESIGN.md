@@ -3,7 +3,7 @@
 > A step-by-step reconstruction of a GPT-style language model in C# / .NET 11, for education.
 > This document is the source of truth for *why* and *how* we build what we build. It is updated at every milestone.
 
-**Status:** M5 complete. **Next:** M6 — Transformer block and model. **Last updated:** milestone 5.
+**Status:** M6 complete. **Next:** M7 — training a GPT. **Last updated:** milestone 6.
 
 ---
 
@@ -169,6 +169,9 @@ get us there one piece at a time.
 
 ### 3.1 Diagram
 
+Drawn with shapes and parameter counts in [`diagrams/gpt-model.svg`](diagrams/gpt-model.svg); the inside of one block in
+[`diagrams/transformer-block.svg`](diagrams/transformer-block.svg). In text:
+
 ```
  tokens  [batch, context]                                  e.g. "R", "O", "M", "E", "O", ":"
     │
@@ -224,16 +227,19 @@ small corpus.
 | `d_ff` (MLP hidden width) | 512 | `4 × d_model`, the conventional ratio. |
 | `dropout` | 0.0 | Off for clarity. We discuss it in M7 as a regulariser. |
 | Precision | `float` (32-bit) | See D-002. |
-| **Total parameters** | **≈ 0.8 M** | ~197k per block × 4 + embeddings (~8k) + positions (~16k) + final norm. |
+| **Total parameters** | **826,433** | 198,272 per block × 4 + token embeddings (8,320) + positions (16,384) + final norm (256) + logits head (8,385); see §3.3. |
 
 ### 3.3 Parameter count sanity check
 
-Per block: attention has four projections of `d_model × d_model` (`W_q, W_k, W_v, W_o`) = 4·128² = 65,536;
-the MLP has two matrices, `128×512` and `512×128` = 131,072; biases and two layer norms add a few hundred.
-That is ≈ 197k per block, × 4 = ≈ 790k. Adding the token and position embeddings brings the total to ≈ 0.8M.
+Per block: attention has four projections of `d_model × d_model` with biases (`W_q, W_k, W_v, W_o`) = 4·(128² + 128) = 66,048;
+the MLP has two matrices with biases, `128×512 + 512` and `512×128 + 128` = 131,712; two layer norms add 2·(128 + 128) = 512.
+That is 198,272 per block, × 4 = 793,088. Adding the token embeddings (65·128 = 8,320), the position embeddings (128·128 = 16,384),
+the final layer norm (256) and the logits head (128·65 + 65 = 8,385) brings the total to **826,433** — "≈ 0.8 M".
 Keeping this arithmetic in mind is useful: it is the first thing to check when a model trains too slowly or
-runs out of memory, and it is a nice test for our own layer implementations (M6: "the model reports the parameter
-count we computed by hand").
+runs out of memory, and it is a test for our own layer implementations: `GptTests.ReferenceConfigurationHasTheHandComputedParameterCount`
+builds the model and finds exactly this number, and `GptConfig.ExpectedParameterCount()` states the same arithmetic as a formula.
+Two observations the exact numbers make: **64 % of the parameters are in the MLPs**, the part that is "just" a dense
+network (§2.3), against 32 % in attention; and the model is small enough that the whole thing fits in a megabyte of floats.
 
 ---
 
@@ -478,14 +484,12 @@ LittleLM.slnx                     # solution (XML format; .NET 11 and Visual Stu
 Directory.Build.props             # shared settings: net11.0, C# latest, nullable, warnings as errors
 global.json                       # pins the .NET 11 SDK and the Microsoft.Testing.Platform test runner
 src/LittleLM.Core/                # the library: everything educational
-  Tensors/      Tensor.cs, TensorOps.cs, Shape.cs
   Autograd/     Tensor.Autograd.cs, GradMode.cs, Functions.cs
-  Layers/       ILayer.cs, Init.cs, Linear.cs, Mlp.cs, Embedding.cs, Attention.cs
+  Layers/       ILayer.cs, Init.cs, Linear.cs, Mlp.cs, Embedding.cs, Attention.cs, LayerNorm.cs, TransformerBlock.cs
   Text/         Tokenizer.cs (as built; Sampler.cs arrives with M8)
-  Model/        Gpt.cs, GptConfig.cs
-  Training/     Loss.cs, Optimizer.cs (Sgd, AdamW), Trainer.cs, DataLoader.cs, Checkpoint.cs
-  Training/     (as built so far: Losses.cs, Optimizer.cs, Train.cs)
-  Text/         Tokenizer.cs, Sampler.cs
+  Model/        Gpt.cs, GptConfig.cs                 (as built)
+  Training/     (as built so far: Losses.cs, Optimizer.cs, Train.cs; Trainer.cs, DataLoader.cs, Checkpoint.cs, AdamW arrive with M7)
+  (Tensor.cs, TensorMath.cs, Format.cs, VectorMath.cs sit at the root of the project)
 src/LittleLM.Cli/                 # train / sample / inspect commands
 tests/LittleLM.Tests/             # xUnit v3; one test class per component, plus GradCheckTests
 experiments/                      # single-file apps: dotnet run experiments/xxx.cs
@@ -582,8 +586,10 @@ composition of the ones above.
   set to `−∞`, never to a large finite negative constant, so that their weight is exactly 0 (D-025).
 - **Layer norm:** ε = 1e-5 inside the square root, as in the reference implementations.
 - **Initialisation:** weights ~ `Normal(0, 0.02)` for embeddings and linear layers (GPT-2 convention), scaled by
-  `1/√(2·n_layers)` on residual projections; biases zero. Bad initialisation is the most common reason a tiny model
-  fails to train, and we test for it (M3, M6).
+  `1/√(2·n_layers)` on residual projections (the attention output projection and the MLP output); biases zero,
+  layer-norm scale 1 and shift 0. Bad initialisation is the most common reason a tiny model fails to train, and we
+  test for its consequence (M3, M6: fresh blocks barely change the stream). The MLP layers inside a block use the same
+  0.02 rather than the Kaiming default of M3's standalone `Mlp`: the block's layer norm fixes the input scale.
 - **Reproducibility:** all randomness flows through one seeded `System.Random`; a fixed seed gives identical runs on the same machine.
 - **Non-finite guards:** `Trainer` checks for `NaN`/`∞` in the loss every step and fails loudly with the step number.
 
@@ -667,6 +673,8 @@ Short, dated decisions with their rationale. Changed decisions are recorded, not
 | D-026 | The "copy the previous token" test uses random sequences over a 6-symbol alphabet and embeddings initialised at std 0.5 | The test is about the mechanism, not the corpus: iid tokens remove the shortcut by which a per-position path could guess the previous token from the current one, and a 1-layer plain-SGD model has no LayerNorm for which GPT-2's 0.02 is tuned (revisited in M6–M7). Eight seeds, 300 steps: loss < 0.01, accuracy 100 % | Train it on Shakespeare (the experiment does: 100 % in 1500 steps, but 20× slower in a test); std 0.02 "because GPT-2 does" without being able to say why |
 | D-027 | Attention layers are stateless: `ForwardWithWeights` returns an `AttentionOutput` record (output + weights) instead of remembering "last weights" | The weights are the softmax output that the forward pass computed anyway — returning them is free; a field on the layer would keep the last graph alive and make the layer depend on its history | A `LastAttentionWeights` property |
 | D-028 | `GradientCheck.Check(ILayer, x)` checks every *parameter* of a layer, in addition to its inputs | Verifies the wiring (every bias added, every projection reached) rather than only the derivative rules | Checking inputs only, as in M2–M4 |
+| D-029 | The model uses GPT-2's initialisation: `Normal(0, 0.02)` everywhere, residual projections scaled by `1/√(2·n_layers)`; layer norms start at scale 1, shift 0 | A deep stack must start close to the identity; scaled-down residual writes keep the stream's variance from growing with depth. Standalone layers keep Xavier/Kaiming defaults (D-020): they have no layer norm in front of them | Xavier/Kaiming everywhere — tuned for tanh/ReLU without normalisation; "small random numbers" |
+| D-030 | The gradient-check tolerance can be raised per call, with the reason written at the call site | The default `h = 1e-2` assumes parameters of order 1; the model's 0.02-scale weights make it a 50 % perturbation, and the truncation error grows with composition depth. One scalar in 237 exceeded 2e-3 by 20 % — a wrong derivative is off by far more | Smaller `h` everywhere (float32 rounding error grows as ε/h); raising the default tolerance |
 
 ---
 
@@ -692,6 +700,9 @@ Short, dated decisions with their rationale. Changed decisions are recorded, not
 | **Gradient** | The derivative of the loss with respect to a parameter; the direction to move against. |
 | **Layer norm** | Per-position normalisation that keeps activations in a healthy range. |
 | **Logit** | Unnormalised score for a vocabulary entry, before softmax. |
+| **Logits head** | The final linear layer (`d_model → vocab`) that produces the logits; also called the output head. |
+| **Pre-norm** | Block layout that applies layer norm to a sub-layer's *input* (`x + SubLayer(LN(x))`); the residual stream itself stays unnormalised. |
+| **Residual stream** | The vector at each position that flows unchanged through all the blocks, to which every sub-layer adds a correction. |
 | **Loss** | A single number measuring how wrong the model is; lower is better. |
 | **Parameter** | A learned weight or bias. "800k parameters" counts these, not attention weights. |
 | **Residual connection** | `x + SubLayer(x)`: a shortcut around a sub-layer that makes deep stacks trainable. |
@@ -732,15 +743,14 @@ into ChatGPT. M5 is the first of them to land in the repository.
 | Character-level language modelling | M4 | NETtalk 1987; Sutskever et al. 2011 | ✅ |
 | **Attention**: every token looks at every other token (queries, keys, values, the causal mask) | M5 | Bahdanau et al. 2014 (inside RNN translators); scaled dot-product by Luong et al. 2015 | ❌ did not exist |
 | **Multi-head self-attention**, the block's routing layer | M5 | Vaswani et al. 2017 | ❌ |
+| **Residual (skip) connections** `x + f(x)` around every sub-layer | M6 | Highway networks 2015; ResNet 2015 | ❌ |
+| **The Transformer block**: pre-norm attention + MLP with shortcuts; the decoder-only GPT stack | M6 | Vaswani et al. **2017**; pre-norm 2019 | ❌ |
 
 ### 9.2 What is still to come — and when it was invented
 
 | Concept | Milestone | Origin |
 |---------|-----------|--------|
-| Residual (skip) connections `x + f(x)` | M6 | Highway networks 2015; ResNet 2015 |
-| Residual (skip) connections `x + f(x)` | M6 | Highway networks 2015; ResNet 2015 |
-| **Self-attention-only architecture, the Transformer**; positional encodings; pre-norm blocks | M6 | Vaswani et al. **2017**; pre-norm 2019 |
-| Weight tying (if adopted) | M6–M7 | Press & Wolf 2017; GPT-2 2019 |
+| Weight tying (if adopted) | M7 | Press & Wolf 2017; GPT-2 2019 |
 | AdamW optimiser; warmup + decay schedules | M7 | Kingma & Ba 2014; Loshchilov & Hutter 2017 |
 | Dropout | M7 | Srivastava et al. 2014 |
 | Subword tokenisation (BPE) — a stretch goal; we stay character-level | M10 | Sennrich et al. 2016 |

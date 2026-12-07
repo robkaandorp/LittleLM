@@ -160,7 +160,18 @@ public sealed class MultiHeadAttention : ILayer
     /// True by default: position i may read positions 0 … i only. False gives every position the whole
     /// sequence — the encoder variant, useful for visualisation and for tests of what the mask does.
     /// </param>
-    public MultiHeadAttention(int dModel, int heads, Random random, bool causal = true)
+    /// <param name="projectionInit">Initialisation of W_q, W_k and W_v; Xavier by default.</param>
+    /// <param name="outputInit">
+    /// Initialisation of W_o; Xavier by default. A Transformer block passes a smaller scale here: W_o writes
+    /// into a residual stream (see <see cref="TransformerBlock"/>).
+    /// </param>
+    public MultiHeadAttention(
+        int dModel,
+        int heads,
+        Random random,
+        bool causal = true,
+        Func<int, int, Random, Tensor>? projectionInit = null,
+        Func<int, int, Random, Tensor>? outputInit = null)
     {
         if (heads <= 0 || dModel <= 0 || dModel % heads != 0)
         {
@@ -170,10 +181,10 @@ public sealed class MultiHeadAttention : ILayer
         DModel = dModel;
         Heads = heads;
         Causal = causal;
-        QueryProjection = new Linear(dModel, dModel, random);
-        KeyProjection = new Linear(dModel, dModel, random);
-        ValueProjection = new Linear(dModel, dModel, random);
-        OutputProjection = new Linear(dModel, dModel, random);
+        QueryProjection = new Linear(dModel, dModel, random, projectionInit);
+        KeyProjection = new Linear(dModel, dModel, random, projectionInit);
+        ValueProjection = new Linear(dModel, dModel, random, projectionInit);
+        OutputProjection = new Linear(dModel, dModel, random, outputInit);
     }
 
     /// <summary>Applies attention to <paramref name="x"/> of shape <c>[batch, context, d_model]</c>; returns the same shape.</summary>

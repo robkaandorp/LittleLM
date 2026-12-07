@@ -18,17 +18,22 @@ public sealed class Mlp : ILayer
     /// Initialisation of the hidden layer: Kaiming by default (suits ReLU); pass <see cref="Init.Xavier"/>
     /// for tanh or sigmoid.
     /// </param>
+    /// <param name="outputInit">
+    /// Initialisation of the output layer: Xavier by default. A Transformer block passes a smaller scale
+    /// here, because this layer writes into a residual stream (see <see cref="TransformerBlock"/>).
+    /// </param>
     public Mlp(
         int inFeatures,
         int hiddenFeatures,
         int outFeatures,
         Random random,
         Func<Tensor, Tensor>? activation = null,
-        Func<int, int, Random, Tensor>? hiddenInit = null)
+        Func<int, int, Random, Tensor>? hiddenInit = null,
+        Func<int, int, Random, Tensor>? outputInit = null)
     {
         Activation = activation ?? Functions.Relu;
         Hidden = new Linear(inFeatures, hiddenFeatures, random, hiddenInit ?? Init.Kaiming);
-        Output = new Linear(hiddenFeatures, outFeatures, random, Init.Xavier);
+        Output = new Linear(hiddenFeatures, outFeatures, random, outputInit ?? Init.Xavier);
     }
 
     public Tensor Forward(Tensor x) => Output.Forward(Activation(Hidden.Forward(x)));
