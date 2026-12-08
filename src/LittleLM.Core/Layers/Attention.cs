@@ -232,7 +232,8 @@ public sealed class MultiHeadAttention : ILayer
         Random random,
         bool causal = true,
         Func<int, int, Random, Tensor>? projectionInit = null,
-        Func<int, int, Random, Tensor>? outputInit = null)
+        Func<int, int, Random, Tensor>? outputInit = null,
+        bool bias = true)
     {
         if (heads <= 0 || dModel <= 0 || dModel % heads != 0)
         {
@@ -242,10 +243,10 @@ public sealed class MultiHeadAttention : ILayer
         DModel = dModel;
         Heads = heads;
         Causal = causal;
-        QueryProjection = new Linear(dModel, dModel, random, projectionInit);
-        KeyProjection = new Linear(dModel, dModel, random, projectionInit);
-        ValueProjection = new Linear(dModel, dModel, random, projectionInit);
-        OutputProjection = new Linear(dModel, dModel, random, outputInit);
+        QueryProjection = new Linear(dModel, dModel, random, projectionInit, bias);
+        KeyProjection = new Linear(dModel, dModel, random, projectionInit, bias);
+        ValueProjection = new Linear(dModel, dModel, random, projectionInit, bias);
+        OutputProjection = new Linear(dModel, dModel, random, outputInit, bias);
     }
 
     /// <summary>Applies attention to <paramref name="x"/> of shape <c>[batch, context, d_model]</c>; returns the same shape.</summary>
@@ -257,6 +258,118 @@ public sealed class MultiHeadAttention : ILayer
     /// </summary>
     public AttentionOutput ForwardWithWeights(Tensor x)
     {
+        var (batch, context) = CheckInput(x);
+
+        // Project once for all heads: each projection produces the queries/keys/values of all H heads side by side.
+        var q = QueryProjection.Forward(x);   // [B, T, d_model]
+        var k = KeyProjection.Forward(x);
+        var v = ValueProjection.Forward(x);
+        var q4 = HeadLayout.SplitHeads(q.Reshape(batch, context, Heads, HeadDim));   // [B, H, T, d_head]
+        var k4 = HeadLayout.SplitHeads(k.Reshape(batch, context, Heads, HeadDim));
+        var v4 = HeadLayout.SplitHeads(v.Reshape(batch, context, Heads, HeadDim));
+
+        var result = ScaledDotProductAttention.ComputeChecked(q4, k4, v4, Causal);        // [B, H, T, d_head]
+        return Project(result);
+    }
+
+    /// <summary>
+    /// Prefill: computes q/k/v for every position of <paramref name="x"/>, stores k/v for the next
+    /// tokens, and returns the ordinary causal attention output. Used once at the start of a
+    /// generation, so the prompt is not recomputed once per generated character.
+    /// </summary>
+    internal Tensor Prefill(Tensor x, LayerKvCache cache)
+    {
+        var (batch, context) = CheckInput(x);
+        if (batch != 1)
+        {
+            throw new ShapeException($"The KV cache currently supports batch 1, got batch {batch}.");
+        }
+
+        if (context > cache.Context)
+        {
+            throw new ShapeException($"A context of {context} tokens exceeds the cache capacity of {cache.Context}.");
+        }
+
+        var k = HeadLayout.SplitHeads(KeyProjection.Forward(x).Reshape(batch, context, Heads, HeadDim));
+        var v = HeadLayout.SplitHeads(ValueProjection.Forward(x).Reshape(batch, context, Heads, HeadDim));
+        CopyIntoCache(k, v, cache, 0, context);
+
+        var q = HeadLayout.SplitHeads(QueryProjection.Forward(x).Reshape(batch, context, Heads, HeadDim));
+        var result = ScaledDotProductAttention.ComputeChecked(q, k, v, Causal);
+        return Project(result).Output;
+    }
+
+    /// <summary>
+    /// Appends one position's keys and values to the cache, then lets its query attend to the whole
+    /// cache. Returns the attention output for the new position, shape <c>[1, 1, d_model]</c>.
+    /// </summary>
+    internal Tensor Decode(Tensor x, LayerKvCache cache, int position)
+    {
+        var (batch, context) = CheckInput(x);
+        if (batch != 1 || context != 1)
+        {
+            throw new ShapeException($"Cached decoding takes exactly one position, got {Format.Shape(x.Shape)}.");
+        }
+
+        if ((uint)position >= (uint)cache.Context)
+        {
+            throw new ShapeException($"Position {position} is outside a cache of {cache.Context} slots.");
+        }
+
+        var k = KeyProjection.Forward(x);
+        var v = ValueProjection.Forward(x);
+        var q = QueryProjection.Forward(x);
+        for (var head = 0; head < Heads; head++)
+        {
+            var source = head * HeadDim;
+            var destination = (head * cache.Context + position) * HeadDim;
+            VectorMath.Copy(k.Data, source, cache.Keys, destination, HeadDim);
+            VectorMath.Copy(v.Data, source, cache.Values, destination, HeadDim);
+        }
+
+        var length = position + 1;
+        var scale = 1f / MathF.Sqrt(HeadDim);
+        var output = new Tensor(1, 1, DModel);
+        var scores = new float[length];
+        for (var head = 0; head < Heads; head++)
+        {
+            var qOffset = head * HeadDim;
+            var max = float.NegativeInfinity;
+            for (var p = 0; p < length; p++)
+            {
+                var kOffset = (head * cache.Context + p) * HeadDim;
+                var score = scale * VectorMath.Dot(q.Data.AsSpan(qOffset, HeadDim), cache.Keys.AsSpan(kOffset, HeadDim));
+                scores[p] = score;
+                if (score > max)
+                {
+                    max = score;
+                }
+            }
+
+            var sum = 0f;
+            for (var p = 0; p < length; p++)
+            {
+                var weight = MathF.Exp(scores[p] - max);
+                scores[p] = weight;
+                sum += weight;
+            }
+
+            var outOffset = head * HeadDim;
+            for (var p = 0; p < length; p++)
+            {
+                var vOffset = (head * cache.Context + p) * HeadDim;
+                VectorMath.AddScaled(
+                    output.Data.AsSpan(outOffset, HeadDim),
+                    cache.Values.AsSpan(vOffset, HeadDim),
+                    scores[p] / sum);
+            }
+        }
+
+        return OutputProjection.Forward(output);
+    }
+
+    private (int Batch, int Context) CheckInput(Tensor x)
+    {
         if (x.Rank != 3)
         {
             throw new ShapeException($"MultiHeadAttention expects [batch, context, d_model], got {Format.Shape(x.Shape)}.");
@@ -267,29 +380,29 @@ public sealed class MultiHeadAttention : ILayer
             throw new ShapeException($"MultiHeadAttention expects inputs with {DModel} features, got {x.Describe()}.");
         }
 
-        var batch = x.Shape[0];
-        var context = x.Shape[1];
+        return (x.Shape[0], x.Shape[1]);
+    }
 
-        // Project once for all heads: each projection produces the queries/keys/values of all H heads side by side.
-        var q = QueryProjection.Forward(x);   // [B, T, d_model]
-        var k = KeyProjection.Forward(x);
-        var v = ValueProjection.Forward(x);
-
-        // Split the width into heads and move the head axis next to the batch axis, so that each
-        // (batch, head) pair is one independent attention over a [T, d_head] block. These two
-        // rearrangements are direct block copies: the general axis-swap loop's divide-per-element
-        // index arithmetic is the expensive way to do exactly this.
-        var q4 = HeadLayout.SplitHeads(q.Reshape(batch, context, Heads, HeadDim));   // [B, H, T, d_head]
-        var k4 = HeadLayout.SplitHeads(k.Reshape(batch, context, Heads, HeadDim));
-        var v4 = HeadLayout.SplitHeads(v.Reshape(batch, context, Heads, HeadDim));
-
-        var result = ScaledDotProductAttention.ComputeChecked(q4, k4, v4, Causal);        // [B, H, T, d_head]
-
-        // Merge the heads: put the head axis back next to the feature axis and flatten the two into
-        // one width again — "concatenate the heads". Then mix them with the output projection.
+    private AttentionOutput Project(AttentionOutput result)
+    {
         var merged = HeadLayout.MergeHeads(result.Output);   // [B, T, d_model]
-        var output = OutputProjection.Forward(merged);
-        return new AttentionOutput(output, result.AttentionWeights);
+        return new AttentionOutput(OutputProjection.Forward(merged), result.AttentionWeights);
+    }
+
+    private void CopyIntoCache(Tensor k, Tensor v, LayerKvCache cache, int position, int count)
+    {
+        // k and v are [1, H, count, d_head]; the cache is [H, capacity, d_head]. The head is the
+        // outer axis in both layouts, so each (head, position) vector is one contiguous copy.
+        for (var head = 0; head < Heads; head++)
+        {
+            for (var t = 0; t < count; t++)
+            {
+                var source = (head * count + t) * HeadDim;
+                var destination = (head * cache.Context + position + t) * HeadDim;
+                VectorMath.Copy(k.Data, source, cache.Keys, destination, HeadDim);
+                VectorMath.Copy(v.Data, source, cache.Values, destination, HeadDim);
+            }
+        }
     }
 
     public IReadOnlyList<Tensor> Parameters() =>

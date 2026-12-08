@@ -90,6 +90,64 @@ public static class Functions
     }
 
     /// <summary>
+    /// GELU in its exact form: <c>½·x·(1 + erf(x/√2))</c>. This is what <c>torch.nn.GELU()</c> uses
+    /// by default; nanoGPT imports need it because their activations were computed with erf, not with
+    /// GPT-2's tanh approximation above.
+    /// </summary>
+    /// <remarks>
+    /// The error function has no elementary closed form, so the forward pass uses the standard
+    /// Abramowitz–Stegun 7.1.26 rational approximation (maximum absolute error about 1.5e-7).
+    /// Its derivative is elementary: <c>d/dx erf(x) = 2/√π · exp(−x²)</c>, so the backward pass is
+    /// exact for the exact formula rather than a numerical derivative.
+    /// </remarks>
+    public static Tensor GeluExact(Tensor x)
+    {
+        var erf = Erf(x * (1f / MathF.Sqrt(2f)));
+        return x * 0.5f * (erf + 1f);
+    }
+
+    private static Tensor Erf(Tensor x)
+    {
+        var result = new Tensor(x.Shape.ToArray());
+        for (var i = 0; i < x.Length; i++)
+        {
+            result.Data[i] = ErfScalar(x.Data[i]);
+        }
+
+        return Tensor.Track(result, [x], static (self, xx) =>
+        {
+            // d/dx erf(x) = (2/√π)·exp(−x²). Keeping this as its own tracked operation means
+            // the rest of the model's backward pass is the ordinary chain rule.
+            var derivative = new Tensor(xx.Shape.ToArray());
+            var scale = 2f / MathF.Sqrt(MathF.PI);
+            for (var i = 0; i < xx.Length; i++)
+            {
+                derivative.Data[i] = self.Grad!.Data[i] * scale * MathF.Exp(-xx.Data[i] * xx.Data[i]);
+            }
+
+            xx.AddGrad(derivative);
+        });
+    }
+
+    private static float ErfScalar(float x)
+    {
+        // Abramowitz & Stegun 7.1.26: erf(x) ≈ 1 − (((((a5·t + a4)·t) + a3)·t + a2)·t + a1)·t·e^(−x²),
+        // t = 1/(1 + p·|x|). The sign is restored afterwards; the polynomial itself is even.
+        const float p = 0.3275911f;
+        const float a1 = 0.254829592f;
+        const float a2 = -0.284496736f;
+        const float a3 = 1.421413741f;
+        const float a4 = -1.453152027f;
+        const float a5 = 1.061405429f;
+
+        var sign = x < 0f ? -1f : 1f;
+        var ax = MathF.Abs(x);
+        var t = 1f / (1f + p * ax);
+        var polynomial = (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t;
+        return sign * (1f - polynomial * MathF.Exp(-ax * ax));
+    }
+
+    /// <summary>
     /// Layer normalisation over the last axis:
     /// <c>y = γ·(x − μ)/√(σ² + ε) + β</c>, with μ and σ² computed per row.
     /// </summary>

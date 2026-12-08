@@ -30,17 +30,27 @@ public sealed class LayerNorm : ILayer
     /// <summary>Small constant inside the square root that guards against a zero variance.</summary>
     public float Eps { get; }
 
-    public LayerNorm(int dim, float eps = 1e-5f)
+    /// <summary>Whether beta is trainable (false for bias-free nanoGPT imports).</summary>
+    public bool HasBias { get; }
+
+    /// <param name="dim">Width of the vectors to normalise.</param>
+    /// <param name="eps">Variance floor; 1e-5 as in the reference implementations.</param>
+    /// <param name="bias">
+    /// False makes <see cref="Beta"/> a fixed zero vector rather than a parameter, matching nanoGPT's
+    /// <c>bias=False</c> layer norm. Gamma remains trainable either way.
+    /// </param>
+    public LayerNorm(int dim, float eps = 1e-5f, bool bias = true)
     {
         if (dim <= 0)
         {
-            throw new ArgumentException($"LayerNorm needs a positive width, got {dim}.");
+            throw new ArgumentException($"LayerNorm needs a positive width, got {dim}.", nameof(dim));
         }
 
         Dim = dim;
         Eps = eps;
+        HasBias = bias;
         Gamma = Tensor.Ones(dim).RequireGrad();
-        Beta = Tensor.Zeros(dim).RequireGrad();
+        Beta = bias ? Tensor.Zeros(dim).RequireGrad() : Tensor.Zeros(dim);
     }
 
     /// <summary>Normalises every last-axis slice of <paramref name="x"/> (one vector per position).</summary>
@@ -54,5 +64,5 @@ public sealed class LayerNorm : ILayer
         return Functions.LayerNorm(x, Gamma, Beta, Eps);
     }
 
-    public IReadOnlyList<Tensor> Parameters() => [Gamma, Beta];
+    public IReadOnlyList<Tensor> Parameters() => HasBias ? [Gamma, Beta] : [Gamma];
 }

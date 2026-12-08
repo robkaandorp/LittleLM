@@ -26,6 +26,8 @@ they are plain text and need no tools.
 | [`training-loop.svg`](docs/diagrams/training-loop.svg) | One step of training — sample a batch, forward, backward, set the learning rate, update, measure — around the train/validation split, with the warm-up/cosine learning-rate curve drawn from its formula |
 | [`sampling.svg`](docs/diagrams/sampling.svg) | The generation loop — the text so far, one forward pass, ÷ temperature, top-k, softmax, nucleus, draw, append — and the same eight logits drawn as bars under each setting |
 | [`performance.svg`](docs/diagrams/performance.svg) | What M9 changes: SIMD lanes in the matmul inner loop, the batch split into independent graphs with a deterministic gradient merge, and the measured before/after step times |
+| [`kv-cache.svg`](docs/diagrams/kv-cache.svg) | M10 generation: prefill the prompt once, decode one position from cached K/V, and fall back to whole-window passes when absolute positions make a full cache stale |
+| [`nanogpt-import.svg`](docs/diagrams/nanogpt-import.svg) | M10 checkpoint import: read nanoGPT's ZIP without Python, transpose PyTorch linear weights, split fused QKV, and recover the character vocabulary from `meta.pkl` |
 
 ## Why?
 
@@ -63,13 +65,16 @@ deliverables and acceptance criteria for each are in the [design document](docs/
 | M7 | ✅ Training a GPT | Next-token prediction over a batch, AdamW, learning-rate warm-up and decay, baselines, overfitting and the validation split |
 | M8 | ✅ Generation | The autoregressive loop, greedy decoding, temperature, top-k and nucleus sampling, what a checkpoint must carry |
 | M9 | ✅ Performance | SIMD with `Vector<T>`, allocations, parallelism, profiling |
-| M10 | Stretch goals | Checkpoint import, evaluation, KV cache, mixed precision |
+| M10 | ✅ Stretch goals | KV-cached generation, nanoGPT checkpoint import, held-out evaluation, sampling comparison (mixed precision not attempted) |
 
-**Current status: M9 done — the model trains, generates, and is measured faster.** The small configuration
-(79,553 parameters) reaches a held-out loss of 2.44 in 200 steps and 2.20 in 600, against 3.35 for a letter count
-and 2.48 for a "previous letter" count; its output is English-looking gibberish. M9 made the reference training
-step **8.1× faster** (2,420.5 → 298.4 ms, batch 16) and the small step **3.8× faster** (148.5 → 39.2 ms), with
-before/after numbers in the [design document](docs/DESIGN.md#5-milestones). Next up: M10's stretch goals.
+**Current status: M10 done — the model trains, generates with a KV cache, evaluates itself, and imports
+nanoGPT.** The small configuration (79,553 parameters) reaches a held-out loss of 2.44 in 200 steps and 2.20 in
+600, against 3.35 for a letter count and 2.48 for a "previous letter" count; its output is English-looking
+gibberish. M9 made the reference training step **8.1× faster** (2,420.5 → 298.4 ms, batch 16) and the small step
+**3.8× faster** (148.5 → 39.2 ms). M10's KV cache is **9.6–35.0× faster** in the reference generation
+benchmark while the context has room, and its importer reads a real 812,416-parameter nanoGPT checkpoint
+without Python. Full measurements and the absolute-position fallback are in the
+[design document](docs/DESIGN.md#5-milestones).
 
 ## Project layout
 
@@ -79,10 +84,10 @@ Directory.Build.props      # shared settings: net11.0, C# 15, nullable, warnings
 global.json                # pins the .NET 11 SDK
 ├── src/
 │   ├── LittleLM.Core/       # tensors, autograd, layers, model, training (class library)
-│   └── LittleLM.Cli/        # command-line front end: inspect (M6), train (M7), sample (M8)
+│   └── LittleLM.Cli/        # inspect (M6), train (M7), sample (M8), evaluate/import/compare (M10)
 ├── tests/
 │   ├── LittleLM.Tests/      # xUnit v3 tests, including numerical gradient checks
-│   └── LittleLM.Benchmarks/ # BenchmarkDotNet suite for M9 (dev-time only)
+│   └── LittleLM.Benchmarks/ # BenchmarkDotNet suite for M9–M10 (dev-time only)
 ├── experiments/             # single-file C# scripts (dotnet run experiments/xxx.cs)
 ├── data/                    # small training corpora (not committed if large)
 └── docs/
@@ -115,9 +120,14 @@ dotnet run experiments/gpt.cs                      # M6: where the parameters ar
 dotnet run experiments/train.cs                    # M7: the baselines, the overfit sanity check, a loss curve in characters, what a trained model says, SGD against AdamW
 dotnet run experiments/sample.cs                   # M8: the model's next-character distribution, the same seed under each sampling strategy, how many candidates top-k and the nucleus keep
 dotnet run -c Release experiments/performance.cs  # M9: scalar vs SIMD dot product, matmul, and a full training step
+dotnet run -c Release experiments/m10.cs           # M10: cache equivalence/speed, the sliding fallback, evaluation and sampling stats
+dotnet run experiments/import-nanogpt.cs            # M10: inspect a nanoGPT ckpt.pt + meta.pkl and generate from it
 dotnet run --project src/LittleLM.Cli -- inspect   # M6: the structure and parameter count of the reference model (try --layers 2 --heads 8)
 dotnet run --project src/LittleLM.Cli -- train     # M7: train the small model on Tiny Shakespeare for 1,000 steps and save littlelm.lm (≈ 9 minutes)
-dotnet run --project src/LittleLM.Cli -- sample    # M8: continue "ROMEO:" from littlelm.lm, 300 characters at temperature 0.8 with top-k 40
+dotnet run --project src/LittleLM.Cli -- sample    # M8+M10: 300 characters from littlelm.lm, using the KV cache by default
+dotnet run --project src/LittleLM.Cli -- evaluate   # M10: held-out loss, perplexity and top-1 accuracy
+dotnet run --project src/LittleLM.Cli -- compare    # M10: the same prompt/seed under five sampling strategies
+dotnet run --project src/LittleLM.Cli -- import --checkpoint ckpt.pt --meta meta.pkl --out littlelm.lm  # M10: nanoGPT
 ```
 
 ### Benchmarks and performance
@@ -129,6 +139,7 @@ complete AdamW training step on both the small and reference configurations:
 dotnet run -c Release --project tests/LittleLM.Benchmarks -- --filter *Vector*
 dotnet run -c Release --project tests/LittleLM.Benchmarks -- --filter *MatMul*
 dotnet run -c Release --project tests/LittleLM.Benchmarks -- --filter *TrainingStep*
+dotnet run -c Release --project tests/LittleLM.Benchmarks -- --filter *Generation*
 dotnet run -c Release --project tests/LittleLM.Benchmarks -- --list flat
 dotnet run -c Release --project tests/LittleLM.Benchmarks -- --filter *Vector* --job short
 ```
@@ -162,19 +173,63 @@ configuration of the design document instead of the small default. See `--help` 
 
 ### Generating
 
-`sample` loads a checkpoint (which carries its own vocabulary, so the corpus is not needed), runs the model on
-the prompt, and prints characters as it generates them — one forward pass per character:
+`sample` loads a checkpoint (which carries its own vocabulary, so the corpus is not needed) and prints
+characters as it generates them. Since M10 it prefills the prompt once, then decodes each character from the
+KV cache. `--no-kv-cache` keeps the M8 whole-window loop for comparison:
 
 ```bash
 dotnet run --project src/LittleLM.Cli -- sample --prompt "ROMEO:" --max-tokens 300 --temperature 0.8 --top-k 40 --seed 1
 dotnet run --project src/LittleLM.Cli -- sample --temperature 0          # greedy: always the most likely character (deterministic)
 dotnet run --project src/LittleLM.Cli -- sample --top-p 0.9              # nucleus: keep the fewest characters that reach 90 % probability
+dotnet run --project src/LittleLM.Cli -- sample --no-kv-cache            # the M8 loop: one whole window per character
 ```
 
 The knobs change which character is *picked*, not the model. Greedy decoding (`--temperature 0`) always takes the
 most likely character and repeats itself; a temperature above 1 makes the choice more random, below 1 more
 decisive; `--top-k N` keeps only the N best candidates; `--top-p F` keeps the fewest that together reach that
-probability. The same `--seed` reproduces a run exactly.
+probability. The same `--seed` reproduces a run exactly. The timing line after each run splits the work into
+prefill, cached decode and whole-window fallback. The fallback is not a bug: LittleLM has learned absolute
+position embeddings, so when the context fills and slides, cached keys/values for the old slots are stale and
+the window must be recomputed. See the [KV-cache diagram](docs/diagrams/kv-cache.svg) for the details.
+
+### Evaluating and comparing
+
+`evaluate` scores a checkpoint on the held-out 10 % of a corpus, using exactly the same fixed windows and
+position weighting as `Trainer.Validate`, and adds perplexity (`exp(loss)`) and top-1 accuracy:
+
+```bash
+$ dotnet run --project src/LittleLM.Cli -- evaluate --checkpoint littlelm.lm
+littlelm.lm — vocab 65, context 64, d_model 64, 2 layers, 4 heads, d_ff 128
+held-out tokens 111,488 in 109 batches
+mean loss 2.0641; perplexity 7.878; top-1 accuracy 39.56 %
+```
+
+`compare` runs five sampling strategies from the same prompt and seed and reports speed and two diversity
+statistics: distinct characters and repeated-bigram fraction (a crude repetition indicator, not a quality
+score):
+
+```bash
+dotnet run --project src/LittleLM.Cli -- compare --checkpoint littlelm.lm --prompt "ROMEO:" --max-tokens 100
+```
+
+Both commands, the cache comparison and the measurements are also in `experiments/m10.cs`.
+
+### Importing nanoGPT
+
+`import` reads a nanoGPT character-level checkpoint without Python, PyTorch or any ML package, and writes a
+native LittleLM checkpoint:
+
+```bash
+dotnet run --project src/LittleLM.Cli -- import --checkpoint ckpt.pt --meta meta.pkl --out littlelm.lm
+dotnet run --project src/LittleLM.Cli -- sample --checkpoint littlelm.lm --prompt "ROMEO:"
+```
+
+A `.pt` file is a ZIP of `data.pkl` plus raw tensor storage. The importer implements the data-oriented pickle
+subset, transposes PyTorch's `[out,in]` linear weights into LittleLM's `[in,out]`, splits the fused QKV
+projection, honours nanoGPT's exact (erf) GELU and `bias=True`/`bias=False` conventions, and reads the
+character vocabulary from `meta.pkl`. The imported model keeps a separate output head, copied from the tied
+token embedding. GPT-2 BPE checkpoints, non-contiguous tensors and unsupported pickle constructs are rejected
+rather than silently misread. The [import diagram](docs/diagrams/nanogpt-import.svg) shows the conversion.
 
 ### Training data
 

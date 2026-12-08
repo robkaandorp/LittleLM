@@ -445,7 +445,8 @@ public sealed class TrainerTests
     [Fact]
     public void CheckpointIsFourBytesPerNumberAndNothingElse()
     {
-        // 4 magic + 4 version + 7·4 configuration + 4 vocabulary count + 2·45 characters + 4 tensor count = 134 bytes
+        // 4 magic + 4 version + 7·4 configuration + 4 GELU + 1 bias + 4 vocabulary count + 2·45 characters
+        // + 4 tensor count = 139 bytes (version 3; version 2 was 134 without the activation/bias flags),
         // then per tensor 4 length + 4·values.
         var tokenizer = Tokenizer.FromCharacters(new string(Enumerable.Range(32, 45).Select(i => (char)i).ToArray()));
         var model = TinyModel(45, 17);
@@ -455,7 +456,43 @@ public sealed class TrainerTests
             Checkpoint.Save(model, tokenizer, path);
             var tensors = model.Parameters().Count;
 
-            Assert.Equal(134 + 4 * tensors + 4L * model.ParameterCount(), new FileInfo(path).Length);
+            Assert.Equal(139 + 4 * tensors + 4L * model.ParameterCount(), new FileInfo(path).Length);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    [Fact]
+    public void CheckpointVersionTwoLoadsWithBiasesAndTanhGelu()
+    {
+        // Version 3 inserted GeluKind (int32) and Bias (bool) after InitStd. Version 2 did not have
+        // them: it means the tanh approximation and the biases every pre-M10 model was trained with.
+        var tokenizer = Tokenizer.FromText("ROMEO: the quick brown fox\n");
+        var model = TinyModel(tokenizer.VocabSize, 16);
+        var path = Path.Combine(Path.GetTempPath(), $"littlelm-v2-{Guid.NewGuid():N}.lm");
+        try
+        {
+            Checkpoint.Save(model, tokenizer, path);
+            var v3 = File.ReadAllBytes(path);
+            var v2 = new byte[v3.Length - 5];
+            using (var writer = new BinaryWriter(File.Create(path)))
+            {
+                writer.Write(v3, 0, 4);                 // magic
+                writer.Write(2);                        // version
+                writer.Write(v3, 8, 7 * 4);             // six architecture ints + the float init std
+                writer.Write(v3, 8 + 7 * 4 + 5, v2.Length - (8 + 7 * 4));
+            }
+
+            var reloaded = Checkpoint.Load(path, new Random(99));
+            Assert.Equal(GeluKind.TanhApproximate, reloaded.Model.Config.Gelu);
+            Assert.True(reloaded.Model.Config.Bias);
+            Assert.Equal(model.ParameterCount(), reloaded.Model.ParameterCount());
+            foreach (var (a, b) in model.Parameters().Zip(reloaded.Model.Parameters()))
+            {
+                Assert.Equal(a.Data, b.Data);
+            }
         }
         finally
         {

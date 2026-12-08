@@ -7,7 +7,7 @@ using LittleLM.Core;
 //   1. what the model wants to say next: its distribution after a prompt, before and after temperature;
 //   2. the same prompt and the same seed under each sampling strategy — what each knob does to the text;
 //   3. why filter: how many characters top-k and the nucleus keep at each step;
-//   4. the cost of generation: one forward pass per character.
+//   4. the cost of generation: one cached position per character since M10.
 //
 // Uses littlelm.lm when it exists (train it with the CLI); otherwise trains a tiny model here first.
 
@@ -122,9 +122,9 @@ var clock = Stopwatch.StartNew();
 Generator.Generate(model, tokenizer, prompt, 300, new Random(1), new SamplingOptions(Temperature: 0.8f, TopK: 40));
 clock.Stop();
 Console.WriteLine($"4. The cost: 300 characters in {clock.Elapsed.TotalSeconds:F1} s, {300 / clock.Elapsed.TotalSeconds:F0} characters per second");
-Console.WriteLine($"   Each character is a forward pass over the last {model.Config.ContextLength} tokens (no cache: M10 adds one),");
-Console.WriteLine($"   so generating {length} characters costs as much as {length} training steps of a batch of one — training is parallel");
-Console.WriteLine($"   over positions, generation is not. That is the asymmetry §4.2 describes, measured.");
+Console.WriteLine($"   Since M10 the prompt is prefilled once and each new character attends to the cached keys/values");
+Console.WriteLine($"   of the last {model.Config.ContextLength} tokens, so the cost per character is one position, not one window — see");
+Console.WriteLine($"   experiments/m10.cs. Generation is still sequential: training is parallel over positions, generation is not.");
 
 static float[] LastRowLogits(Gpt model, int[] window)
 {

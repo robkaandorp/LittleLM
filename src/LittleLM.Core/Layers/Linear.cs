@@ -28,13 +28,17 @@ public sealed class Linear : ILayer
 
     public int Out { get; }
 
-    public Linear(int inFeatures, int outFeatures, Random random, Func<int, int, Random, Tensor>? init = null)
+    public Linear(int inFeatures, int outFeatures, Random random, Func<int, int, Random, Tensor>? init = null, bool bias = true)
     {
         In = inFeatures;
         Out = outFeatures;
+        HasBias = bias;
         Weight = (init ?? Init.Xavier)(inFeatures, outFeatures, random).RequireGrad();
-        Bias = Tensor.Zeros(outFeatures).RequireGrad();
+        Bias = bias ? Tensor.Zeros(outFeatures).RequireGrad() : Tensor.Zeros(outFeatures);
     }
+
+    /// <summary>Whether this layer has a trainable bias. False for bias-free nanoGPT imports.</summary>
+    public bool HasBias { get; }
 
     public Tensor Forward(Tensor x)
     {
@@ -46,5 +50,5 @@ public sealed class Linear : ILayer
         return TensorMath.AddToRows(TensorMath.MatMul(x, Weight), Bias);
     }
 
-    public IReadOnlyList<Tensor> Parameters() => [Weight, Bias];
+    public IReadOnlyList<Tensor> Parameters() => HasBias ? [Weight, Bias] : [Weight];
 }

@@ -149,32 +149,38 @@ public sealed class PositionalEmbedding : IParameterized
     /// Position vectors for <paramref name="length"/> positions, replicated across <paramref name="batchShape"/>:
     /// returns shape <c>batchShape + [length, Dim]</c>. With an empty batch shape the result is <c>[length, Dim]</c>.
     /// </summary>
-    public Tensor Forward(int length, params int[] batchShape)
-    {
-        if (length > MaxLength)
-        {
-            throw new ShapeException($"A context of {length} exceeds the positional table of {MaxLength} rows.");
-        }
+    public Tensor Forward(int length, params int[] batchShape) => ForwardRange(0, length, batchShape);
 
+    /// <summary>
+    /// Position vectors for the half-open slot range <c>[start, start + count)</c>, replicated across
+    /// <paramref name="batchShape"/>. Generation uses this to add the absolute position of the one new
+    /// token during cached decoding; the ordinary forward pass always starts at slot 0.
+    /// </summary>
+    public Tensor ForwardRange(int start, int count, params int[] batchShape)
+    {
+        if (start < 0 || count < 0 || start + count > MaxLength)
+        {
+            throw new ShapeException($"Positions [{start}, {start + count}) exceed the table of {MaxLength} rows.");
+        }
         var batches = 1;
         foreach (var d in batchShape)
         {
             batches *= d;
         }
 
-        // ids = [0, 1, …, length−1] repeated once per batch element.
-        var ids = new int[length * batches];
+        // ids = [start, start + 1, …, start + count − 1] repeated once per batch element.
+        var ids = new int[count * batches];
         for (var b = 0; b < batches; b++)
         {
-            for (var t = 0; t < length; t++)
+            for (var t = 0; t < count; t++)
             {
-                ids[b * length + t] = t;
+                ids[b * count + t] = start + t;
             }
         }
 
         var shape = new int[batchShape.Length + 1];
         batchShape.CopyTo(shape, 0);
-        shape[^1] = length;
+        shape[^1] = count;
 
         return Embedding.Gather(Table.Table, ids, shape);
     }

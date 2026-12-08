@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  LittleLM — Explainer diagram: milestone M10, importing a nanoGPT checkpoint without Python.
+  Open in a browser.
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 820" width="1200" height="820" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#37474f"/>
+    </marker>
+    <style>
+      .title { font-size: 23px; font-weight: 600; fill: #102027; }
+      .subtitle { font-size: 13px; fill: #546e7a; }
+      .heading { font-size: 16px; font-weight: 600; fill: #102027; }
+      .body { font-size: 12px; fill: #263238; }
+      .small { font-size: 11px; fill: #546e7a; }
+      .code { font-size: 11px; fill: #37474f; font-family: Consolas, Menlo, monospace; }
+      .center { font-size: 12px; fill: #263238; text-anchor: middle; }
+      .centerSmall { font-size: 11px; fill: #546e7a; text-anchor: middle; }
+      .file { fill: #fff3e0; stroke: #fb8c00; stroke-width: 1.3; }
+      .tensor { fill: #e3f2fd; stroke: #1e88e5; stroke-width: 1.3; }
+      .model { fill: #e8f5e9; stroke: #43a047; stroke-width: 1.3; }
+      .vocab { fill: #f3e5f5; stroke: #8e24aa; stroke-width: 1.3; }
+      .arrow { stroke: #37474f; stroke-width: 2; fill: none; marker-end: url(#arrow); }
+      .guide { stroke: #b0bec5; stroke-width: 1; stroke-dasharray: 4 3; }
+    </style>
+  </defs>
+  <rect width="1200" height="820" fill="#ffffff"/>
+  <text x="30" y="36" class="title">Milestone M10 — nanoGPT → LittleLM, without Python</text>
+  <text x="30" y="58" class="subtitle">A .pt file is a ZIP: data.pkl describes tensors and data/0, data/1, … hold their raw storage. The importer reads the data-oriented pickle subset; it never imports or executes Python.</text>
+
+  <text x="30" y="100" class="heading">1 · Two files carry different things</text>
+  <rect x="30" y="120" width="350" height="124" class="file"/>
+  <text x="50" y="147" class="heading">ckpt.pt (ZIP)</text>
+  <text x="50" y="172" class="code">data.pkl  → model_args, state_dict</text>
+  <text x="50" y="194" class="code">data/0 … data/27 → float storages</text>
+  <text x="50" y="217" class="small">no token IDs, no vocabulary, no architecture guarantee</text>
+  <rect x="420" y="120" width="350" height="124" class="vocab"/>
+  <text x="440" y="147" class="heading">meta.pkl</text>
+  <text x="440" y="172" class="code">itos = ['\n', ' ', '!', … 'z']</text>
+  <text x="440" y="194" class="body">the character for each output logit</text>
+  <text x="440" y="217" class="small">required: a character checkpoint, not GPT-2 BPE</text>
+  <path d="M770 182 L830 182" class="arrow"/>
+  <rect x="838" y="120" width="332" height="124" class="model"/>
+  <text x="858" y="147" class="heading">NanoGptCheckpoint.Load</text>
+  <text x="858" y="172" class="body">check vocab size, read model_args</text>
+  <text x="858" y="194" class="body">copy every tensor, transpose, split</text>
+  <text x="858" y="217" class="body">build model + tokenizer together</text>
+
+  <line x1="30" y1="274" x2="1170" y2="274" class="guide"/>
+
+  <text x="30" y="304" class="heading">2 · Three layout differences that must not be guessed</text>
+
+  <rect x="30" y="326" width="350" height="198" class="tensor"/>
+  <text x="50" y="353" class="heading">Linear: [out, in] → [in, out]</text>
+  <text x="50" y="378" class="code">PyTorch:  y = x · Wᵀ + b</text>
+  <text x="50" y="398" class="code">LittleLM: y = x · W  + b</text>
+  <g>
+    <rect x="55" y="420" width="70" height="70" fill="#bbdefb" stroke="#1e88e5"/>
+    <text x="90" y="445" class="center">W</text><text x="90" y="465" class="centerSmall">[out, in]</text>
+  </g>
+  <path d="M140 455 L200 455" class="arrow"/>
+  <g>
+    <rect x="215" y="420" width="70" height="70" fill="#bbdefb" stroke="#1e88e5"/>
+    <text x="250" y="445" class="center">Wᵀ</text><text x="250" y="465" class="centerSmall">[in, out]</text>
+  </g>
+  <text x="50" y="510" class="small">embedding is copied, not transposed</text>
+
+  <rect x="420" y="326" width="350" height="198" class="tensor"/>
+  <text x="440" y="353" class="heading">Fused QKV: split, then transpose</text>
+  <text x="440" y="378" class="code">c_attn.weight [3d, d]</text>
+  <g>
+    <rect x="445" y="402" width="280" height="26" fill="#c5cae9" stroke="#3949ab"/>
+    <text x="585" y="420" class="centerSmall">Q rows 0 … d−1</text>
+    <rect x="445" y="428" width="280" height="26" fill="#d1c4e9" stroke="#5e35b1"/>
+    <text x="585" y="446" class="centerSmall">K rows d … 2d−1</text>
+    <rect x="445" y="454" width="280" height="26" fill="#b2dfdb" stroke="#00897b"/>
+    <text x="585" y="472" class="centerSmall">V rows 2d … 3d−1</text>
+  </g>
+  <text x="440" y="505" class="small">the same row ranges split c_attn.bias</text>
+
+  <rect x="810" y="326" width="360" height="198" class="model"/>
+  <text x="830" y="353" class="heading">Conventions that affect predictions</text>
+  <text x="830" y="380" class="body">GELU: nanoGPT uses torch.nn.GELU()</text>
+  <text x="830" y="400" class="code">0.5·x·(1 + erf(x/√2))</text>
+  <text x="830" y="424" class="body">bias=True: copy all linear + norm biases</text>
+  <text x="830" y="446" class="body">bias=False: fixed zero vectors, not parameters</text>
+  <text x="830" y="472" class="body">lm_head tied to token embedding: copy</text>
+  <text x="830" y="494" class="body">it into LittleLM's separate head matrix</text>
+
+  <line x1="30" y1="554" x2="1170" y2="554" class="guide"/>
+
+  <text x="30" y="584" class="heading">3 · A restricted pickle reader, not a Python bridge</text>
+  <text x="30" y="608" class="body">The reader implements protocol 2/3/4/5 opcodes for primitives, tuples, lists, dicts, GLOBAL and persistent IDs. It recognises tensor/storage/namespace builders and leaves unknown objects inert. REDUCE cannot call an arbitrary function; out-of-band buffers and non-contiguous tensor views are rejected with an explanation.</text>
+  <text x="30" y="634" class="body">Ties to the checkpoint are checked: shape and stride are validated before a copy, vocabulary size must match model_args, and unknown storage or multi-character vocabulary entries stop the import rather than corrupt a model.</text>
+
+  <rect x="30" y="664" width="1140" height="126" fill="#f5f5f5" stroke="#b0bec5" stroke-width="1.2"/>
+  <text x="48" y="690" class="heading">Worked result — LuckyLuke007/nanogpt-shakespeare</text>
+  <text x="48" y="715" class="body">vocab 65, context 64, d_model 128, 4 layers, 4 heads, d_ff 512, GELU exact, bias=False · 812,416 parameters · 28 tensors · 3.1 MB LittleLM checkpoint.</text>
+  <text x="48" y="739" class="body">After "ROMEO:" the top prediction is a newline (logit 10.25); save/load preserves every logit exactly. Held-out Tiny Shakespeare: loss 1.8589, perplexity 6.416, top-1 44.42 %.</text>
+  <text x="48" y="765" class="small">tests/LittleLM.Tests/NanoGptCheckpointTests.cs uses a real checkpoint when /tmp/nanogpt is present and self-contained synthetic ZIPs everywhere else.</text>
+</svg>

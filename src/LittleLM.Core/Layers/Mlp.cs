@@ -29,11 +29,12 @@ public sealed class Mlp : ILayer
         Random random,
         Func<Tensor, Tensor>? activation = null,
         Func<int, int, Random, Tensor>? hiddenInit = null,
-        Func<int, int, Random, Tensor>? outputInit = null)
+        Func<int, int, Random, Tensor>? outputInit = null,
+        bool bias = true)
     {
         Activation = activation ?? Functions.Relu;
-        Hidden = new Linear(inFeatures, hiddenFeatures, random, hiddenInit ?? Init.Kaiming);
-        Output = new Linear(hiddenFeatures, outFeatures, random, outputInit ?? Init.Xavier);
+        Hidden = new Linear(inFeatures, hiddenFeatures, random, hiddenInit ?? Init.Kaiming, bias);
+        Output = new Linear(hiddenFeatures, outFeatures, random, outputInit ?? Init.Xavier, bias);
     }
 
     public Tensor Forward(Tensor x) => Output.Forward(Activation(Hidden.Forward(x)));

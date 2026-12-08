@@ -5,7 +5,7 @@ namespace LittleLM.Cli;
 /// <summary>
 /// Command-line front end: <c>inspect</c> (M6), <c>train</c> (M7) and <c>sample</c> (M8).
 /// </summary>
-public static class Program
+public static partial class Program
 {
     public static int Main(string[] args)
     {
@@ -30,6 +30,12 @@ public static class Program
                 return Train(args[1..]);
             case "sample":
                 return Sample(args[1..]);
+            case "evaluate":
+                return Evaluate(args[1..]);
+            case "import":
+                return Import(args[1..]);
+            case "compare":
+                return CompareSampling(args[1..]);
         }
 
         Console.Error.WriteLine($"Unknown command '{args[0]}'.");
@@ -49,6 +55,15 @@ public static class Program
                 throw new ArgumentException($"Unknown option '{args[i]}'.");
             }
 
+            // A few options are boolean flags. They may be written alone or followed by true/false.
+            if (name is "--reference" or "--no-kv-cache")
+            {
+                options[name] = i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal)
+                    ? args[++i]
+                    : "true";
+                continue;
+            }
+
             if (i + 1 >= args.Length)
             {
                 throw new ArgumentException($"{name} needs a value.");
@@ -63,6 +78,8 @@ public static class Program
     private static int Get(Dictionary<string, string> o, string name, int fallback) => o.TryGetValue(name, out var v) ? int.Parse(v, System.Globalization.CultureInfo.InvariantCulture) : fallback;
 
     private static float Get(Dictionary<string, string> o, string name, float fallback) => o.TryGetValue(name, out var v) ? float.Parse(v, System.Globalization.CultureInfo.InvariantCulture) : fallback;
+
+    private static bool Flag(Dictionary<string, string> o, string name) => o.TryGetValue(name, out var v) && bool.Parse(v);
 
     /// <summary>
     /// Builds a model (without training it) and prints what it is made of. The default is the reference
@@ -103,7 +120,7 @@ public static class Program
 
             var text = File.ReadAllText(data);
             var tokenizer = Tokenizer.FromText(text);
-            var config = o.ContainsKey("--reference")
+            var config = Flag(o, "--reference")
                 ? GptConfig.Reference(tokenizer.VocabSize)
                 : GptConfig.Small(tokenizer.VocabSize);
             var feedForward = Get(o, "--d-ff", config.DFeedForward ?? -1);
@@ -159,15 +176,16 @@ public static class Program
     }
 
     /// <summary>
-    /// Generates text from a saved checkpoint: one forward pass per character, printed as it is produced. The
-    /// prompt must be written with characters the model's vocabulary knows (for Tiny Shakespeare: plain
+    /// Generates text from a saved checkpoint, printed as it is produced: M10 prefills the prompt once and
+    /// decodes from the KV cache; <c>--no-kv-cache</c> runs the M8 one-whole-window-per-character reference.
+    /// The prompt must be written with characters the model's vocabulary knows (for Tiny Shakespeare: plain
     /// upper and lower case, punctuation, spaces and newlines).
     /// </summary>
     private static int Sample(string[] args)
     {
         try
         {
-            var o = Options(args, ["--checkpoint", "--prompt", "--max-tokens", "--temperature", "--top-k", "--top-p", "--seed"]);
+            var o = Options(args, ["--checkpoint", "--prompt", "--max-tokens", "--temperature", "--top-k", "--top-p", "--seed", "--no-kv-cache"]);
             var checkpoint = o.GetValueOrDefault("--checkpoint", "littlelm.lm");
             if (!File.Exists(checkpoint))
             {
@@ -192,11 +210,13 @@ public static class Program
             Console.WriteLine();
 
             var clock = System.Diagnostics.Stopwatch.StartNew();
-            var text = Generator.Generate(model, tokenizer, prompt, maxTokens, new Random(seed >= 0 ? seed + 1 : Environment.TickCount), options, Console.Write);
+            GenerationReport? report = null;
+            var text = Generator.Generate(model, tokenizer, prompt, maxTokens, new Random(seed >= 0 ? seed + 1 : Environment.TickCount), options, Console.Write,
+                useKvCache: !Flag(o, "--no-kv-cache"), onReport: r => report = r);
             clock.Stop();
             Console.WriteLine();
             Console.WriteLine();
-            Console.WriteLine($"{maxTokens} characters in {clock.Elapsed.TotalSeconds:F1} s ({maxTokens / clock.Elapsed.TotalSeconds:F0} characters/s; one forward pass per character, the cost M9 and M10 bring down).");
+            Console.WriteLine($"{maxTokens} characters in {clock.Elapsed.TotalSeconds:F1} s ({maxTokens / clock.Elapsed.TotalSeconds:F0} characters/s; {DescribeGeneration(report)})");
             return 0;
         }
         catch (Exception ex) when (ex is ArgumentException or FormatException or OverflowException or InvalidOperationException or InvalidDataException)
@@ -204,6 +224,12 @@ public static class Program
             return Fail(ex.Message);
         }
     }
+
+    private static string DescribeGeneration(GenerationReport? report) => report is null
+        ? "generation report unavailable"
+        : $"prefill {report.Value.PrefillTokens} tokens in {report.Value.Prefill.TotalMilliseconds:F0} ms, " +
+          $"cached decode {report.Value.CachedDecodeTokens} tokens in {report.Value.Decode.TotalMilliseconds:F0} ms, " +
+          $"whole-window {report.Value.WholeWindowTokens} tokens in {report.Value.WholeWindow.TotalMilliseconds:F0} ms";
 
     private static int Fail(string message)
     {
@@ -220,7 +246,10 @@ public static class Program
         Console.WriteLine("Commands:");
         Console.WriteLine("  inspect     Print a model's structure and parameter count          (milestone M6)");
         Console.WriteLine("  train       Train the model on a text corpus and save a checkpoint (milestone M7)");
-        Console.WriteLine("  sample      Generate text from a saved checkpoint                  (milestone M8)");
+        Console.WriteLine("  sample      Generate text from a saved checkpoint                  (M8 + M10 KV cache)");
+        Console.WriteLine("  evaluate    Held-out loss, perplexity and top-1 accuracy           (milestone M10)");
+        Console.WriteLine("  import      Import nanoGPT ckpt.pt + meta.pkl into LittleLM        (milestone M10)");
+        Console.WriteLine("  compare     Compare sampling strategies on one checkpoint         (milestone M10)");
         Console.WriteLine();
         Console.WriteLine("inspect options (defaults are the reference configuration of docs/DESIGN.md §3.2):");
         Console.WriteLine("  --vocab N        vocabulary size            (65)      --layers N    Transformer blocks      (4)");
@@ -240,7 +269,19 @@ public static class Program
         Console.WriteLine("  --checkpoint PATH  the model to sample from (littlelm.lm)       --temperature F  divide the logits (0.8; 0 = greedy)");
         Console.WriteLine("  --prompt TEXT     the text to continue (\"ROMEO:\")                --top-k N        keep the N best characters  (40; 0 = all)");
         Console.WriteLine("  --max-tokens N    characters to generate (300)                     --top-p F        nucleus: smallest set of characters summing to p (off)");
-        Console.WriteLine("  --seed N          seed for the draws (the clock)");
+        Console.WriteLine("  --seed N          seed for the draws (the clock)                  --no-kv-cache  use the M8 whole-window pass per character");
+        Console.WriteLine();
+        Console.WriteLine("evaluate options:");
+        Console.WriteLine("  --checkpoint PATH  the model to score (littlelm.lm)               --batch N      evaluation windows per pass (16)");
+        Console.WriteLine("  --data PATH        held-out text corpus (data/tiny-shakespeare.txt)");
+        Console.WriteLine();
+        Console.WriteLine("import options:");
+        Console.WriteLine("  --checkpoint PATH  nanoGPT ckpt.pt (ckpt.pt)                       --out PATH     LittleLM file to write (littlelm.lm)");
+        Console.WriteLine("  --meta PATH        nanoGPT meta.pkl (meta.pkl)");
+        Console.WriteLine();
+        Console.WriteLine("compare options:");
+        Console.WriteLine("  --checkpoint PATH  the model to sample (littlelm.lm)                --max-tokens N  characters per strategy (100)");
+        Console.WriteLine("  --prompt TEXT      the shared prompt (\"ROMEO:\")                     --seed N        seed for each strategy (1)");
         Console.WriteLine();
         Console.WriteLine("Options:");
         Console.WriteLine("  --version   Print version information");

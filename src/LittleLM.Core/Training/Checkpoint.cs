@@ -16,21 +16,23 @@ public sealed record LoadedModel(Gpt Model, Tokenizer Tokenizer);
 /// including a script that imports a checkpoint from another framework (M10).
 /// </para>
 /// <para>
-/// Format (version 2): the ASCII magic <c>LTLM</c>, an int32 format version, the configuration (six int32:
-/// vocab, context, d_model, layers, heads, d_ff or −1 for "4 × d_model", then a float32 init std), the
-/// vocabulary (an int32 count and that many UTF-16 code units, in ID order), an int32 count of parameter
-/// tensors, then for each tensor an int32 length and that many float32. The vocabulary is 134 bytes for Shakespeare.
+/// Format (version 3): the ASCII magic <c>LTLM</c>, an int32 format version, the configuration (six int32:
+/// vocab, context, d_model, layers, heads, d_ff or −1 for "4 × d_model", then a float32 init std), an int32
+/// <see cref="GeluKind"/> and a bool bias flag, the vocabulary (an int32 count and that many UTF-16 code
+/// units, in ID order), an int32 count of parameter tensors, then for each tensor an int32 length and that
+/// many float32. The vocabulary is 134 bytes for Shakespeare and the v3 header adds five bytes to v2's.
 /// </para>
 /// <para>
 /// Version 1 (M7) stored no vocabulary and relied on rebuilding it from the corpus. Generation (M8) must
 /// decode without the corpus, so the characters travel with the weights (D-038); a version-1 file is refused
-/// with a message saying so.
+/// with a message saying so. Version 2 has no activation/bias fields: it is read with the tanh GELU and biases
+/// every pre-M10 model was trained with (D-052).
 /// </para>
 /// </remarks>
 public static class Checkpoint
 {
     private static readonly byte[] Magic = "LTLM"u8.ToArray();
-    private const int Version = 2;
+    private const int Version = 3;
 
     /// <summary>Writes <paramref name="model"/> and the <paramref name="tokenizer"/> it was trained with to
     /// <paramref name="path"/> (overwriting).</summary>
@@ -52,6 +54,8 @@ public static class Checkpoint
         writer.Write(c.NHeads);
         writer.Write(c.DFeedForward ?? -1);
         writer.Write(c.InitStd);
+        writer.Write((int)c.Gelu);
+        writer.Write(c.Bias);
         writer.Write(tokenizer.VocabSize);
         foreach (var ch in tokenizer.Characters)
         {
@@ -84,7 +88,7 @@ public static class Checkpoint
         }
 
         var version = reader.ReadInt32();
-        if (version != Version)
+        if (version is not (2 or 3))
         {
             throw new InvalidDataException(version == 1
                 ? $"{path} was written by milestone 7, before checkpoints carried a vocabulary; train the model again to sample from it."
@@ -98,6 +102,8 @@ public static class Checkpoint
         var heads = reader.ReadInt32();
         var feedForward = reader.ReadInt32();
         var initStd = reader.ReadSingle();
+        var gelu = version >= 3 ? (GeluKind)reader.ReadInt32() : GeluKind.TanhApproximate;
+        var bias = version < 3 || reader.ReadBoolean();
         var count = reader.ReadInt32();
         var characters = new char[count];
         for (var i = 0; i < count; i++)
@@ -109,7 +115,7 @@ public static class Checkpoint
             throw new InvalidDataException($"{path}: the vocabulary of {characters.Length} symbols does not match a model with {vocab}.");
         }
 
-        var config = new GptConfig(vocab, context, dModel, layers, heads, feedForward >= 0 ? feedForward : null, initStd);
+        var config = new GptConfig(vocab, context, dModel, layers, heads, feedForward >= 0 ? feedForward : null, initStd, gelu, bias);
         var model = new Gpt(config, random);
         var parameters = model.Parameters();
         if (reader.ReadInt32() != parameters.Count)

@@ -3,7 +3,7 @@
 > A step-by-step reconstruction of a GPT-style language model in C# / .NET 11, for education.
 > This document is the source of truth for *why* and *how* we build what we build. It is updated at every milestone.
 
-**Status:** M9 complete. **Next:** M10 — stretch goals. **Last updated:** milestone 9.
+**Status:** M10 complete. **Last updated:** milestone 10 (KV cache, nanoGPT import, evaluation; mixed precision deferred).
 
 ---
 
@@ -331,9 +331,12 @@ Three facts worth knowing about the result:
   symbols a little probability; a symbol at 1 % is drawn once in a hundred characters and is mostly wrong. Top-k
   cuts at a fixed count, the nucleus at a fixed probability mass, so the nucleus keeps fewer candidates when the
   model is sure and more when it is guessing.
-- **Generation costs one forward pass per token.** Each pass runs over the whole context window, so a token costs
-  as much as a training step of a batch of one: 300 tokens take about a second for the small model in a Release build.
-  A KV cache would make each pass cost one position instead of 64 (M10, D-040).
+- **Generation costs one forward pass per token — but M10 made that pass one position wide.** The M8 loop ran
+  over the whole context window, so a token cost as much as a training step of a batch of one: 300 tokens took
+  about a second for the small model in a Release build. Since M10 the prompt is prefilled once and subsequent
+  characters are decoded from the KV cache (D-046). The exception is the sliding window: LittleLM's absolute
+  position embeddings make every cached key/value stale when the window moves, so the generator falls back to
+  the M8 whole-window pass once the context fills (D-047).
 
 ---
 
@@ -671,11 +674,92 @@ acceptance criteria are met and this document is updated.
     not the model's target. Generation is unchanged by M9 (still one whole-context forward per character); the
     KV cache is M10.
 
-### M10 — Stretch goals (pick and choose)
+### M10 — Stretch goals (pick and choose) ✅
 - Import a nanoGPT checkpoint (`.pt` → raw tensors) and sample from it.
 - KV cache for faster generation (a direct consequence of the autoregressive loop).
-- `BFloat16` / `Half` experiments for memory and throughput (.NET 11 has `BFloat16` in the base library).
+- `BFloat16` / `Half` experiments for memory and throughput (.NET 11 has `BFloat16` in the base library) — not selected.
 - Evaluation: perplexity on held-out text, and a comparison of sampling strategies.
+
+**Delivered:** all three selected goals, with `evaluate`, `import` and `compare` commands, `experiments/m10.cs`,
+`experiments/import-nanogpt.cs`, two explainers, and generation benchmarks. Mixed precision was not attempted:
+the milestone already had enough interacting representation work (checkpoint compatibility, exact GELU,
+bias-free parameters, cached inference), and half-precision training would need a separate numerical study.
+
+- **KV cache — prefill once, decode one position, never silently change the text.** `Gpt.NewCache()` allocates one
+  `[head, position, head_dim]` K and V array per block, owned by that exact `Gpt` instance. On an empty cache
+  `ForwardCached` is prefill: it runs the normal causal pass and retains K/V. After that, a call takes exactly one
+  token, adds its absolute position vector, computes just that position's Q/K/V, appends K/V and attends to all
+  cached positions with one query. There is no mask in the decode kernel: every cached key is in the past.
+  The kernel is hand-written for the non-square `[1,1,d] × [1,L,d]` case per head, so it allocates one score
+  row per head rather than a full `[T,T]` attention matrix.
+  The acceptance test compares prefill and every decode step against `Forward` on the same window within 2e-5,
+  and compares generated text with the M8 loop under greedy and seeded sampling. A cache from another model,
+  even one with the same config, is rejected: identical shapes do not imply identical weights.
+- **Absolute positions are the boundary.** A full cache cannot slide: sliding changes the position of every
+  surviving token and therefore every cached key/value. `ForwardCached` throws when full; before appending,
+  `Generator` checks `cache.IsFull` and uses the M8 whole-window pass for subsequent characters. A
+  rotary/relative position model could decode indefinitely; that would be a different architecture, not a cache
+  fix. `GenerationReport` splits time and tokens into prefill, cached decode and whole-window fallback, so the
+  CLI cannot hide the cost.
+- **Measured speed, not a universal multiplier.** BenchmarkDotNet `GenerationBenchmarks` compares the same
+  random model and greedy continuation. ShortRun, Release, .NET 11, i7-14700KF, no fallback (the runs fit in
+  the context), milliseconds per whole generation:
+
+  | Model | Tokens | M8 whole-window | M10 KV cache | Speedup | Allocated |
+  |-------|--------|-----------------|--------------|---------|-----------|
+  | Reference (826,433) | 16 | 61.785 | 6.441 | **9.59×** | 30,842 → 3,838 KB (12%) |
+  | Reference (826,433) | 64 | 717.394 | 20.472 | **35.04×** | 355,821 → 11,708 KB (3%) |
+  | Small (79,553) | 16 | 6.555 | 0.729 | **9.00×** | 5,994 → 867 KB (14%) |
+  | Small (79,553) | 64 | 81.313 | 14.481 | **5.62×** | 72,261 → 12,984 KB (18%) |
+
+  `experiments/m10.cs` measures the whole-life case on `littlelm.lm` (best of three): 58 characters inside the
+  64-token context take **74.9 → 4.4 ms (17.0×), 774 → 13,154 chars/s**. For 200 characters the cache serves 58
+  decode positions after a 6-token prefill but the remaining 141 use the fallback, so the run is **405.3 →
+  336.0 ms (1.21×)**, not 17×. The lesson is exactly the one the report is designed to show: an inference
+  optimisation has a regime where it applies, and the boundary must be measured.
+- **nanoGPT import — a data reader, not a Python bridge.** `Interop/PickleReader.cs` implements the protocol
+  2/3/4/5 opcodes needed by a modern `torch.save` ZIP: primitives, tuples/lists/dicts, memo, GLOBAL/STACK_GLOBAL,
+  REDUCE/BUILD, persistent storage IDs, frames and byte arrays. It recognises `_rebuild_tensor_v2`,
+  `_rebuild_parameter`, `OrderedDict`, `Namespace`, `Size`, dtype and device. Unknown globals become inert
+  `PythonObject`s; there is no module import, no arbitrary callable, and no evaluation of pickle code.
+  `NanoGptCheckpoint` reads `model_args` and `state_dict`, maps the tensors and validates shapes/strides before
+  copying. PyTorch linear weights are `[out,in]` and LittleLM's `[in,out]`, so every linear matrix is transposed;
+  nanoGPT's fused `[3d,d]` `c_attn` weight and `[3d]` bias are split into Q, K and V rows first. Embeddings are
+  copied directly. `meta.pkl`'s `itos` supplies the character order and must match `vocab_size`; BPE entries that
+  are not single characters are refused.
+- **Import also forced representation work in the model.** `GeluKind` now selects GPT-2's tanh approximation or
+  nanoGPT's exact `0.5·x·(1+erf(x/√2))`; the latter is composed from primitives so its derivative is checked
+  numerically (D-050). `GptConfig.Bias` models nanoGPT's bias-free mode: fixed zero vectors still exist in the
+  graph where convenient, but are not parameters, and `ExpectedParameterCount` accounts for them (D-051).
+  Checkpoints are format **v3**, carrying the GELU kind and bias flag; v2 files remain loadable and default to
+  tanh-GELU plus biases. A real v2 compatibility regression found during M10 testing was fixed and now has a
+  byte-level round-trip test. The imported head is a separate LittleLM matrix copied from nanoGPT's tied token
+  embedding, which preserves logits while leaving LittleLM's parameter formula intact (D-052).
+- **Real checkpoint acceptance.** `LuckyLuke007/nanogpt-shakespeare` (`ckpt.pt` + `meta.pkl`) imports as vocab
+  65, context 64, width 128, 4 layers, 4 heads, d_ff 512, exact GELU, no bias: **812,416 parameters**, 28 tensors,
+  3.1 MB after saving. After `ROMEO:` the top prediction is a newline (logit 10.25); the save/load round trip is
+  logit-for-logit identical. On Tiny Shakespeare's held-out split it scores **loss 1.8589, perplexity 6.416,
+  top-1 44.42%**. The importer tests also synthesise tiny biased and bias-free torch ZIPs, so CI does not depend
+  on the external fixture.
+- **Evaluation matches training's held-out number.** `Evaluator.Evaluate` walks the same fixed
+  `DataLoader.ValidationBatches()` as `Trainer.Validate`, weights each batch's mean loss by its positions, and
+  adds perplexity `exp(loss)` and top-1 accuracy. A test asserts equality with `Validate` to 1e-6; another
+  builds a model whose logits are certainly class 0 and checks loss ≈ 0, perplexity 1 and accuracy 1.
+  `evaluate` refuses a corpus containing a character outside the checkpoint's own vocabulary, and rejects
+  malformed/empty batches rather than reporting NaN. `SamplingComparison` gives every strategy the same seed,
+  reports distinct tokens/bigrams and a repeated-bigram fraction, and can run both cache paths to prove the
+  text is unchanged.
+- **Observed evaluation on real checkpoints.** On the same 111,488 held-out positions: the small
+  `littlelm.lm` scores **2.0641 / 7.878 / 39.56%**, `littlelm.reference.lm` scores **1.8308 / 6.239 / 45.71%**
+  (loss / perplexity / top-1), and the imported nanoGPT model scores **1.8589 / 6.416 / 44.42%**. These are
+  numbers from the current checkpoints, not new training runs.
+- **Tests and remaining limits.** 317 tests are green. The cache suite covers prefill/decode equivalence,
+  reset/reuse, wrong owner, wrong shapes/counts, training mode, full-cache rejection, seeded generation and the
+  fallback. The import suite covers real-checkpoint smoke, synthetic biased/bias-free imports, exact GELU
+  gradients, vocabulary mismatch and checkpoint v3 round trips; the existing Trainer tests now cover v2 as
+  well. Known limits: cache is batch 1 only, prompt must be non-empty, non-contiguous tensors and out-of-band
+  pickle buffers are unsupported, and only character-level nanoGPT metadata is accepted. Evaluation scores the
+  corpus's final 10% with the same split convention as training; it is not a new held-out benchmark.
 
 ---
 
@@ -691,15 +775,17 @@ src/LittleLM.Core/                # the library: everything educational
   Autograd/     Tensor.Autograd.cs, GradMode.cs, Functions.cs
   Layers/       ILayer.cs, Init.cs, Linear.cs, Mlp.cs, Embedding.cs, Attention.cs, LayerNorm.cs, TransformerBlock.cs
   Text/         Tokenizer.cs, Sampler.cs (a distribution from logits, a draw), Generator.cs (the loop)
-  Model/        Gpt.cs, GptConfig.cs                 (as built)
+  Model/        Gpt.cs, GptConfig.cs, GeluKind.cs, KvCache.cs (M10)
   Training/     Losses.cs, Train.cs, Optimizer.cs (Sgd, AdamW), LRSchedule.cs, DataLoader.cs (Batch, Baselines),
-                 Trainer.cs, Checkpoint.cs   (as built)
+                 Trainer.cs, Checkpoint.cs, Evaluation.cs (M10)
+  Interop/      PickleReader.cs, NanoGptCheckpoint.cs (M10; no Python)
   (Tensor.cs, TensorMath.cs, Format.cs, VectorMath.cs sit at the root of the project)
-src/LittleLM.Cli/                 # inspect (M6), train (M7), sample (M8) — all built
+src/LittleLM.Cli/                 # inspect, train, sample (M6–M8), evaluate, import, compare (M10)
 tests/LittleLM.Tests/             # xUnit v3; one test class per component, plus GradCheckTests
-tests/LittleLM.Benchmarks/        # BenchmarkDotNet (M9, dev-only), benchmark classes + Run
+tests/LittleLM.Benchmarks/        # BenchmarkDotNet (M9, dev-only), training + generation benchmarks
 experiments/                      # single-file apps: dotnet run experiments/xxx.cs
   performance.cs                  # M9 before/after measurements (Release)
+  m10.cs, import-nanogpt.cs       # M10 cache/evaluation and import walkthroughs
 docs/DESIGN.md
   docs/diagrams/  explainer SVGs, one per concept (listed in the README)
 data/                             # corpora (Tiny Shakespeare)
@@ -887,7 +973,7 @@ Short, dated decisions with their rationale. Changed decisions are recorded, not
 | D-015 | `GradMode` stores "disabled", not "enabled" | An `AsyncLocal<T>` only has its initialiser's value in the execution context that ran the initialiser; an "enabled by default" flag read as `false` on the test runner's threads and silently switched off all gradient recording | A plain static `bool` — would not flow across `await` |
 | D-016 | `Backward()` clears gradients of intermediate nodes, leaves accumulate until `ZeroGrad()` | Second pass must reproduce the first; parameters need accumulation across micro-batches later. Same semantics as PyTorch | Always accumulate everywhere — a second `Backward()` doubled the leaf gradient (caught by a test) |
 | D-017 | Gradient checks: `h = 1e-2`, absolute tolerance 2e-3, in float32 | Rounding error ≈ ε/h ≈ 1e-5 and truncation ≈ h² ≈ 1e-5 bound what float32 central differences can show; a wrong derivative is off by ~100%, so this still catches every real bug | The 1e-4 relative tolerance first written down — not achievable in float32 |
-| D-018 | GELU in its tanh form, composed from tracked primitives | .NET has no `erf`; the GPT-2 paper itself uses the tanh form; composing it means its derivative comes from the chain rule with no hand-derived formula | An `erf` approximation and a hand-written derivative |
+| D-018 | GELU in its tanh form by default, composed from tracked primitives | GPT-2 uses the tanh form; composing it means its derivative comes from the chain rule with no hand-derived formula. M10 adds the exact erf form as a separate `GeluKind` for nanoGPT imports (D-050); .NET still has no `erf`, so it uses an explicitly documented approximation with its own derivative | One activation for both model families (wrong); an erf approximation with a hand-written derivative for all models |
 | D-019 | `Reshape` is a gradient-tracked view | Otherwise a reshape in the middle of a graph silently cuts the gradient (attention needs reshapes in M5) | Untracked view, as first written in M1 |
 | D-020 | Layers are objects: `ILayer.Forward(x)` + `Parameters()`; loss functions return a shape-[1] tensor; `Train.Step` is the single forward→loss→backward→update loop | One convention for every layer to come; the optimiser only needs a list of tensors; the loss being a tensor keeps `Backward()` uniform | A `Module` base class with reflection-based parameter discovery — more magic than an educational project wants |
 | D-021 | `IParameterized` (has parameters) is distinct from `ILayer` (takes a `Tensor`); embeddings are `IParameterized` with an integer-index `Forward` | Token IDs are integers; pretending they are floats would be a lie at the type level. `ParameterCount`, optimisers and `ZeroGrad` work on either | Encode IDs as a float tensor and keep one interface |
@@ -915,6 +1001,15 @@ Short, dated decisions with their rationale. Changed decisions are recorded, not
 | D-043 | Give each batch slice a private gradient sink, merge touched parameters in slice order, and weight each slice's loss/seed by its share of positions | Independent slices reproduce the batch-mean gradient; fixed merge order makes the step deterministic; preserving touchedness keeps the optimizer's missing-gradient diagnostic alive | Merge in completion order (non-deterministic); always create zero gradients for unused parameters (silently accepts broken wiring); average slice losses without position weighting |
 | D-044 | Use portable `Vector<float>` with scalar tails and reference loops, not hardware-specific intrinsics or a tensor package | The base class library supplies 8-lane vectors on this machine, the code remains readable and portable, and a scalar oracle stays executable alongside the fast path | `System.Numerics.Tensors` / `TensorPrimitives` package (hides the kernel); AVX2 intrinsics (faster only on one ISA, too much noise for the lesson) |
 | D-045 | BenchmarkDotNet 0.16.0-preview.2 is the sole M9 dev-only dependency, isolated in `tests/LittleLM.Benchmarks` | The release line that recognises the .NET 11 runtime is required; the package must not leak into Core or the CLI. The project is in the solution but not in `dotnet test` | 0.15.8 (fails at runtime on .NET 11: `GetRuntimeVersion not implemented for NotRecognized`); a hand-rolled stopwatch harness alone (kept as `experiments/performance.cs` for teaching, but weaker statistics) |
+| D-046 | Generation is prefill + one-position cached decode by default, with the M8 whole-window loop retained as an executable reference (`--no-kv-cache`) | Prefill computes the prompt once; every later token needs only its own Q/K/V plus the cached K/V, which is the whole point of the milestone. Keeping the old path makes the equivalence and the speed measurable, and gives an inference path when the cache cannot be used | A cache hidden inside `Gpt.Forward` (makes training stateful); always whole-window (M8's cost); only a cache with no reference (unverifiable) |
+| D-047 | A full cache falls back to whole-window passes; it is never slid | LittleLM has learned absolute position embeddings, so shifting the window re-positions every survivor and invalidates every cached K/V. Sliding silently would return different text from `Gpt.Forward`; refusing to append is safer and the report exposes the cost | Sliding K/V without recomputing (wrong under absolute positions); pretending the cache is valid at the boundary; switching to rotary positions inside this milestone |
+| D-048 | A cache belongs to the exact `Gpt` instance that created it | Two models with the same config still have different weights, hence different keys and values. A shape-only check is insufficient | Config-only compatibility (the first M10 design); storing weights or a version number inside the cache (more state to get wrong) |
+| D-049 | nanoGPT import reads the data-oriented pickle subset directly in C# and never executes Python or pickle code | The importer must work with no Python/.NET ML dependency; a restricted opcode reader and explicitly recognised builders keep a checkpoint from running arbitrary code. Tensor shape/stride/vocabulary are validated before copying | A Python export step (a dependency and an extra artefact); TorchSharp/pickle packages (hide the format and violate the zero-runtime-dependency rule); trusting shapes from the file |
+| D-050 | `GeluKind` selects tanh-approximate or exact erf GELU, per checkpoint | nanoGPT uses `torch.nn.GELU()`'s erf form; evaluating those weights with GPT-2's tanh approximation changes every activation. Composing the exact form from primitives keeps the derivative checkable | Always tanh (wrong predictions); a hard-coded erf approximation with a hand-written derivative; silently using one activation for both |
+| D-051 | `GptConfig.Bias` controls trainable biases; bias-free models keep fixed zero vectors | nanoGPT's `bias=False` checkpoint has no bias tensors, but zero vectors keep the forward path uniform and make the parameter formula explicit. Keeping them out of `Parameters()` prevents AdamW from updating non-existent tensors | Separate code paths for biased/bias-free layers; representing absent biases as trainable zeros (wrong parameter count and weight decay) |
+| D-052 | Checkpoint format v3 stores GELU kind and bias; v2 loads as tanh + biases | These two settings change the meaning of the weights, so they must travel with them. The original v2 semantics are exactly tanh and biases, which makes backward compatibility unambiguous | A new magic/breaking all old files; putting metadata only in the model config; converting old weights (unnecessary) |
+| D-053 | `Evaluator` uses `DataLoader.ValidationBatches()` and position weighting, exactly like `Trainer.Validate` | A held-out number must be comparable to the number training printed; perplexity is `exp` of that same mean, not a differently weighted metric | A fresh random validation split for the CLI (different number, not comparable); averaging batch means unweighted (last smaller batch counts too much) |
+| D-054 | Sampling comparisons share one seed and report simple diversity statistics, but do not call repetition a quality score | The seed isolates the strategy as the variable; distinct tokens and repeated bigrams make the visible difference measurable without pretending to be human judgement | Different random streams per strategy (confounded); only one example per strategy; a learned/perceptual quality metric (out of scope) |
 
 ---
 
@@ -931,7 +1026,10 @@ Short, dated decisions with their rationale. Changed decisions are recorded, not
 | **Batch** | The examples one optimiser step is taken on: here 16 random windows of `context + 1` characters, each contributing `context` predictions. |
 | **Baseline** | A cheap reference a trained model must beat: here the loss of predicting a character from its overall frequency (unigram) or from its predecessor (bigram). |
 | **Causal mask** | Attention mask that forbids looking at future positions. |
-| **Checkpoint** | A saved model: its configuration and every parameter as raw floats (`Checkpoint.Save` / `Load`). |
+| **Checkpoint** | A saved model: its configuration, GELU/bias conventions, vocabulary and every parameter as raw floats (`Checkpoint.Save` / `Load`). |
+| **KV cache** | The per-layer key/value vectors already computed for the generation window. Prefill stores the prompt's; each decode step appends one and attends to all of them. |
+| **Perplexity** | `e^loss`: how many equally likely symbols the model is as uncertain between. A loss of 2.06 is about 7.9 equally likely characters, not 65. |
+| **nanoGPT** | Karpathy's minimal PyTorch GPT implementation. LittleLM's M10 importer reads its character checkpoints directly, without Python. |
 | **Context length** | Maximum number of tokens the model can attend over. |
 | **Cross-entropy** | Loss = mean negative log-probability assigned to the correct next token. |
 | **d_head** | Width of one attention head: `d_model / n_heads`. Scores are divided by `√d_head`. |
@@ -954,7 +1052,9 @@ Short, dated decisions with their rationale. Changed decisions are recorded, not
 | **Residual stream** | The vector at each position that flows unchanged through all the blocks, to which every sub-layer adds a correction. |
 | **Loss** | A single number measuring how wrong the model is; lower is better. |
 | **Parameter** | A learned weight or bias. "800k parameters" counts these, not attention weights. |
-| **Perplexity** | `e^loss`: how many equally likely symbols the model is as uncertain between. A loss of 4.17 is 65 symbols, 2.44 is 11.5. |
+| **Top-1 accuracy** | The fraction of positions whose arg-max logit is the actual next token. It is measured alongside loss, but it is not what training optimises. |
+| **Prefill / decode** | Prefill is the one causal pass that fills the KV cache with a prompt; decode is each subsequent one-position pass. |
+| **Bigram repetition** | In `compare`, `1 − distinct adjacent token pairs / total adjacent pairs`. A crude repetition indicator, not a quality score. |
 | **Residual connection** | `x + SubLayer(x)`: a shortcut around a sub-layer that makes deep stacks trainable. |
 | **Softmax** | Turns logits into a probability distribution that sums to 1. |
 | **Sampling** | Choosing the next token at random in proportion to its probability, instead of always taking the most likely one. |

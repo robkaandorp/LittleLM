@@ -44,9 +44,15 @@ public sealed class Gpt : IParameterized
         Tokens = new Embedding(config.VocabSize, config.DModel, random, config.InitStd);
         Positions = new PositionalEmbedding(config.ContextLength, config.DModel, random, config.InitStd);
         Blocks = Enumerable.Range(0, config.NLayers).Select(_ => new TransformerBlock(config, random)).ToList();
-        FinalNorm = new LayerNorm(config.DModel);
-        Head = new Linear(config.DModel, config.VocabSize, random, (fanIn, fanOut, r) => Init.Normal([fanIn, fanOut], r, config.InitStd));
+        FinalNorm = new LayerNorm(config.DModel, bias: config.Bias);
+        Head = new Linear(config.DModel, config.VocabSize, random, (fanIn, fanOut, r) => Init.Normal([fanIn, fanOut], r, config.InitStd), config.Bias);
     }
+
+    /// <summary>
+    /// Allocates the key/value state for one generation. The cache holds no gradients and can be
+    /// reused after <see cref="GptCache.Reset"/>; its shapes come from this model's configuration.
+    /// </summary>
+    public GptCache NewCache() => new(this);
 
     /// <summary>
     /// Runs the model on <paramref name="ids"/>: one row of <paramref name="batch"/> × context token IDs
@@ -72,6 +78,77 @@ public sealed class Gpt : IParameterized
         }
 
         return Head.Forward(FinalNorm.Forward(x));
+    }
+
+    /// <summary>
+    /// Incremental forward pass for generation. On an empty cache this is <em>prefill</em>: all
+    /// <paramref name="ids"/> are evaluated in one ordinary causal pass and their per-layer keys and
+    /// values are retained. On a non-empty cache it is <em>decode</em>: <paramref name="ids"/> must
+    /// contain exactly the one new token, and only that position goes through the layers.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The result is the logits of the positions just processed: shape <c>[1, n, vocab]</c>, where
+    /// <c>n</c> is the prompt length during prefill and 1 during decode. It matches the corresponding
+    /// slice of <see cref="Forward"/> on the same window within float tolerance; that equivalence is
+    /// the acceptance test for the cache.
+    /// </para>
+    /// <para>
+    /// <paramref name="cache"/> must come from this model (<see cref="NewCache"/>). Generation runs
+    /// under <see cref="GradMode.NoGrad"/>; the cache stores no graph and is not a training feature.
+    /// </para>
+    /// </remarks>
+    public Tensor ForwardCached(ReadOnlySpan<int> ids, GptCache cache)
+    {
+        ArgumentNullException.ThrowIfNull(cache);
+        cache.EnsureCompatible(this);
+        if (GradMode.IsEnabled)
+        {
+            throw new InvalidOperationException("Cached decoding is inference-only; run it inside GradMode.NoGrad().");
+        }
+
+        if (ids.Length == 0)
+        {
+            throw new ArgumentException("Cached forward needs at least one token.", nameof(ids));
+        }
+
+        if (cache.Length == 0)
+        {
+            if (ids.Length > Config.ContextLength)
+            {
+                throw new ShapeException($"A prompt of {ids.Length} tokens exceeds the model's context of {Config.ContextLength}.");
+            }
+
+            var x = Tokens.Forward(ids, 1, ids.Length) + Positions.Forward(ids.Length, 1);
+            for (var i = 0; i < Blocks.Count; i++)
+            {
+                x = Blocks[i].ForwardCachedPrefill(x, cache.Layer(i));
+            }
+
+            cache.Advance(ids.Length);
+            return Head.Forward(FinalNorm.Forward(x));
+        }
+
+        if (cache.IsFull)
+        {
+            throw new InvalidOperationException(
+                $"The cache is full at {cache.Capacity} tokens. Slide the window with Gpt.Forward instead of appending.");
+        }
+
+        if (ids.Length != 1)
+        {
+            throw new ArgumentException($"After prefill, cached decoding takes one new token at a time; got {ids.Length}.", nameof(ids));
+        }
+
+        var position = cache.Length;
+        var token = Tokens.Forward(ids, 1, 1) + Positions.ForwardRange(position, 1, 1);
+        for (var i = 0; i < Blocks.Count; i++)
+        {
+            token = Blocks[i].ForwardCachedDecode(token, cache.Layer(i), position);
+        }
+
+        cache.Advance(1);
+        return Head.Forward(FinalNorm.Forward(token));
     }
 
     /// <summary>
@@ -150,14 +227,14 @@ public sealed class Gpt : IParameterized
         for (var i = 0; i < Blocks.Count; i++)
         {
             sb.AppendLine($"  block {i + 1} of {Blocks.Count}");
-            Row(sb, $"    attention   4 × [{d}, {d}] + biases", attention);
-            Row(sb, $"    mlp         [{d}, {Config.FeedForward}] + [{Config.FeedForward}, {d}] + biases", mlp);
-            Row(sb, $"    layer norms 2 × ({d} + {d})", norms);
+            Row(sb, $"    attention   4 × [{d}, {d}]{(Config.Bias ? " + biases" : "")}", attention);
+            Row(sb, $"    mlp         [{d}, {Config.FeedForward}] + [{Config.FeedForward}, {d}]{(Config.Bias ? " + biases" : "")}", mlp);
+            Row(sb, $"    layer norms 2 × ({(Config.Bias ? $"{d} + {d}" : d.ToString())})", norms);
             Row(sb, "    block total", Blocks[i].ParameterCount());
         }
 
         Row(sb, "final layer norm", FinalNorm.ParameterCount());
-        Row(sb, $"logits head  [{d}, {Config.VocabSize}] + bias", Head.ParameterCount());
+        Row(sb, $"logits head  [{d}, {Config.VocabSize}]{(Config.Bias ? " + bias" : "")}", Head.ParameterCount());
         Row(sb, "total", this.ParameterCount());
         sb.AppendLine($"  {Config.ExpectedParameterCount():N0} expected; the model and the formula {(this.ParameterCount() == Config.ExpectedParameterCount() ? "agree" : "DISAGREE")}.");
         return sb.ToString();

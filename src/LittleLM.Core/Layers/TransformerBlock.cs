@@ -46,28 +46,51 @@ public sealed class TransformerBlock : ILayer
         var residualScale = 1f / MathF.Sqrt(2f * config.NLayers);
         var scale = config.InitStd;
 
-        Norm1 = new LayerNorm(d);
+        Norm1 = new LayerNorm(d, bias: config.Bias);
         Attention = new MultiHeadAttention(
             d,
             config.NHeads,
             random,
             projectionInit: (fanIn, fanOut, r) => Init.Normal([fanIn, fanOut], r, scale),
-            outputInit: (fanIn, fanOut, r) => Init.Normal([fanIn, fanOut], r, scale * residualScale));
-        Norm2 = new LayerNorm(d);
+            outputInit: (fanIn, fanOut, r) => Init.Normal([fanIn, fanOut], r, scale * residualScale),
+            bias: config.Bias);
+        Norm2 = new LayerNorm(d, bias: config.Bias);
         FeedForward = new Mlp(
             d,
             config.FeedForward,
             d,
             random,
-            activation: Functions.Gelu,
+            activation: config.Gelu == GeluKind.ExactErf ? Functions.GeluExact : Functions.Gelu,
             hiddenInit: (fanIn, fanOut, r) => Init.Normal([fanIn, fanOut], r, scale),
-            outputInit: (fanIn, fanOut, r) => Init.Normal([fanIn, fanOut], r, scale * residualScale));
+            outputInit: (fanIn, fanOut, r) => Init.Normal([fanIn, fanOut], r, scale * residualScale),
+            bias: config.Bias);
     }
 
     /// <summary>Applies the block to <paramref name="x"/> of shape <c>[batch, context, d_model]</c>; same shape out.</summary>
     public Tensor Forward(Tensor x)
     {
         var y = x + Attention.Forward(Norm1.Forward(x));
+        return y + FeedForward.Forward(Norm2.Forward(y));
+    }
+
+    /// <summary>
+    /// Prefill half of a cached generation: stores this block's keys/values for the prompt and returns
+    /// the same activations as <see cref="Forward"/>. Kept beside <see cref="Forward"/> so the two
+    /// paths can be compared line by line.
+    /// </summary>
+    internal Tensor ForwardCachedPrefill(Tensor x, LayerKvCache cache)
+    {
+        var y = x + Attention.Prefill(Norm1.Forward(x), cache);
+        return y + FeedForward.Forward(Norm2.Forward(y));
+    }
+
+    /// <summary>
+    /// Decode half of a cached generation: one new position through this block, attending to the
+    /// keys/values already stored by <see cref="ForwardCachedPrefill"/>.
+    /// </summary>
+    internal Tensor ForwardCachedDecode(Tensor x, LayerKvCache cache, int position)
+    {
+        var y = x + Attention.Decode(Norm1.Forward(x), cache, position);
         return y + FeedForward.Forward(Norm2.Forward(y));
     }
 
